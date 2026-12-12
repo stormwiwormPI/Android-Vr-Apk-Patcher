@@ -71,6 +71,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.model.AbiCompatibilityMode
 import com.example.model.ApkInspectResult
 import com.example.model.CompatibilityDiagnostic
 import com.example.model.GyroDofMode
@@ -220,7 +221,11 @@ fun PatcherScreen(
                             SettingSwitchRow(
                                 icon = Icons.Rounded.PanTool,
                                 title = "Hand Tracking",
-                                subtitle = "Enable optical V2 hand tracking & pinch gestures",
+                                subtitle = if (uiState.config.dualHandControllers) {
+                                    "2 controllers (Left & Right) • Pinch = Trigger Click"
+                                } else {
+                                    "Optical V2 hand tracking • Pinch = Trigger Click"
+                                },
                                 checked = uiState.config.enableHandTracking,
                                 testTag = "toggle_hand_tracking",
                                 onCheckedChange = { v -> onUpdateConfig { it.copy(enableHandTracking = v) } },
@@ -256,6 +261,34 @@ fun PatcherScreen(
                                             .padding(horizontal = 16.dp, vertical = 12.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
+                                        Text(
+                                            text = "ARM / Native Library Compatibility",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        ChipRow(
+                                            options = AbiCompatibilityMode.entries,
+                                            selected = uiState.config.abiMode,
+                                            labelOf = { it.label },
+                                            onSelect = { m -> onUpdateConfig { it.copy(abiMode = m) } },
+                                        )
+                                        Text(
+                                            text = uiState.config.abiMode.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        CompactToggleRow(
+                                            title = "Extract Native Libs (Unity / ARMv7 Fix)",
+                                            checked = uiState.config.forceExtractNativeLibs,
+                                            onCheckedChange = { v -> onUpdateConfig { it.copy(forceExtractNativeLibs = v) } },
+                                        )
+                                        if (uiState.config.compatibilityMode == VrCompatibilityMode.SAFE_UNIVERSAL) {
+                                            CompactToggleRow(
+                                                title = "Unity Safe Phone Boot (Bypass Hard VR Init)",
+                                                checked = uiState.config.bypassUnityXrBootCrash,
+                                                onCheckedChange = { v -> onUpdateConfig { it.copy(bypassUnityXrBootCrash = v) } },
+                                            )
+                                        }
                                         if (uiState.config.enableOpenXr && uiState.config.compatibilityMode == VrCompatibilityMode.HEADSET_NATIVE) {
                                             CompactToggleRow(
                                                 title = "Force VR-Only Mode (Quest/GearVR)",
@@ -265,7 +298,7 @@ fun PatcherScreen(
                                         }
                                         if (uiState.config.enableHandTracking) {
                                             Text(
-                                                text = "Hand Tracking Frequency",
+                                                text = "Hand Tracking & Dual Controllers",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
@@ -276,9 +309,28 @@ fun PatcherScreen(
                                                 onSelect = { m -> onUpdateConfig { it.copy(handTrackingMode = m) } },
                                             )
                                             CompactToggleRow(
-                                                title = "Pinch-to-Click Input",
+                                                title = "Dual Hand Controllers (Left & Right)",
+                                                checked = uiState.config.dualHandControllers,
+                                                onCheckedChange = { v -> onUpdateConfig { it.copy(dualHandControllers = v) } },
+                                            )
+                                            CompactToggleRow(
+                                                title = "Pinch = Trigger Click (Thumb + Index)",
                                                 checked = uiState.config.pinchToClick,
                                                 onCheckedChange = { v -> onUpdateConfig { it.copy(pinchToClick = v) } },
+                                            )
+                                            if (uiState.config.pinchToClick) {
+                                                LabeledSlider(
+                                                    label = "Pinch Trigger Threshold",
+                                                    valueText = "${(uiState.config.pinchTriggerThreshold * 100).toInt()}%",
+                                                    value = uiState.config.pinchTriggerThreshold,
+                                                    valueRange = 0.45f..0.92f,
+                                                    onValueChange = { v -> onUpdateConfig { it.copy(pinchTriggerThreshold = v) } },
+                                                )
+                                            }
+                                            CompactToggleRow(
+                                                title = "Middle-Finger Pinch = Grip / Grab",
+                                                checked = uiState.config.middlePinchGrip,
+                                                onCheckedChange = { v -> onUpdateConfig { it.copy(middlePinchGrip = v) } },
                                             )
                                         }
                                         if (uiState.config.enableGyroscope) {

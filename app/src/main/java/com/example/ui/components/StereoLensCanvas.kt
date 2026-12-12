@@ -23,7 +23,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 enum class PreviewHandGesture(val label: String) {
-    OPEN_PALM("Open Palm"),
+    OPEN_PALM("Open"),
     PINCH("Pinch"),
     GRAB("Grab"),
 }
@@ -31,7 +31,7 @@ enum class PreviewHandGesture(val label: String) {
 /**
  * Calm, high-clarity Stereoscopic Split-Screen VR Optics renderer with Brown-Conrady radial barrel
  * curvature distortion (k1, k2), IPD lens separation, live gyroscope yaw/pitch/roll grid, and
- * subtle articulated hand-tracking preview.
+ * distinct Left (`L`) & Right (`R`) dual-hand OpenXR controllers with Pinch = Trigger Click rays.
  */
 @Composable
 fun StereoLensCanvas(
@@ -39,7 +39,8 @@ fun StereoLensCanvas(
     yawDeg: Float,
     pitchDeg: Float,
     rollDeg: Float,
-    handGesture: PreviewHandGesture = PreviewHandGesture.OPEN_PALM,
+    leftHandGesture: PreviewHandGesture = PreviewHandGesture.OPEN_PALM,
+    rightHandGesture: PreviewHandGesture = PreviewHandGesture.OPEN_PALM,
     showHudElements: Boolean = true,
     onManualDrag: ((deltaYaw: Float, deltaPitch: Float) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -77,7 +78,8 @@ fun StereoLensCanvas(
             yawDeg = yawDeg,
             pitchDeg = pitchDeg,
             rollDeg = rollDeg,
-            handGesture = handGesture,
+            leftHandGesture = leftHandGesture,
+            rightHandGesture = rightHandGesture,
             showHudElements = showHudElements,
         )
 
@@ -91,7 +93,8 @@ fun StereoLensCanvas(
             yawDeg = yawDeg,
             pitchDeg = pitchDeg,
             rollDeg = rollDeg,
-            handGesture = handGesture,
+            leftHandGesture = leftHandGesture,
+            rightHandGesture = rightHandGesture,
             showHudElements = showHudElements,
         )
 
@@ -115,7 +118,8 @@ private fun DrawScope.drawEyeViewport(
     yawDeg: Float,
     pitchDeg: Float,
     rollDeg: Float,
-    handGesture: PreviewHandGesture,
+    leftHandGesture: PreviewHandGesture,
+    rightHandGesture: PreviewHandGesture,
     showHudElements: Boolean,
 ) {
     val padding = minOf(viewportWidth, viewportHeight) * 0.06f
@@ -214,10 +218,23 @@ private fun DrawScope.drawEyeViewport(
         }
 
         if (config.enableHandTracking && showHudElements) {
-            drawHandSkeleton(
-                isRightHand = eyeIndex == 1,
-                gesture = handGesture,
-                project = { x, y -> project(x, y, depthShift = 1.8f) },
+            // Render BOTH Left Hand Controller (L) and Right Hand Controller (R) in BOTH eyes
+            // so 2 distinct hand controllers appear cleanly in stereoscopic 3D.
+            if (config.dualHandControllers) {
+                drawHandControllerSkeleton(
+                    isRightHand = false,
+                    gesture = leftHandGesture,
+                    pinchToClick = config.pinchToClick,
+                    middlePinchGrip = config.middlePinchGrip,
+                    project = { x, y -> project(x, y, depthShift = 1.65f) },
+                )
+            }
+            drawHandControllerSkeleton(
+                isRightHand = true,
+                gesture = rightHandGesture,
+                pinchToClick = config.pinchToClick,
+                middlePinchGrip = config.middlePinchGrip,
+                project = { x, y -> project(x, y, depthShift = 1.65f) },
             )
         }
 
@@ -311,76 +328,210 @@ private fun DrawScope.drawCurvedSpatialPanel(
     )
 }
 
-private fun DrawScope.drawHandSkeleton(
+/**
+ * Draws an anatomically mirrored Left (`L`, cool sky-blue) or Right (`R`, emerald-mint) OpenXR
+ * hand controller skeleton with a wrist controller ring + `L`/`R` badge, thumb+index Pinch =
+ * Trigger Click glow + trigger laser ray, and middle-finger Grip highlight.
+ */
+private fun DrawScope.drawHandControllerSkeleton(
     isRightHand: Boolean,
     gesture: PreviewHandGesture,
+    pinchToClick: Boolean,
+    middlePinchGrip: Boolean,
     project: (Float, Float) -> Offset,
 ) {
-    val mirror = if (isRightHand) 1f else -1f
-    val wrist = Offset(mirror * 0.28f, 0.62f)
-    val palm = Offset(mirror * 0.24f, 0.44f)
+    val side = if (isRightHand) 1f else -1f
+    val wrist = Offset(side * 0.36f, 0.64f)
+    val palm = Offset(side * 0.32f, 0.46f)
 
     val fingerSpread = when (gesture) {
         PreviewHandGesture.OPEN_PALM -> 1.0f
-        PreviewHandGesture.PINCH -> 0.55f
-        PreviewHandGesture.GRAB -> 0.25f
+        PreviewHandGesture.PINCH -> 0.58f
+        PreviewHandGesture.GRAB -> 0.22f
     }
 
+    // Thumb points inward toward screen center on both hands (proper L/R chirality)
     val thumbTip = when (gesture) {
-        PreviewHandGesture.PINCH -> Offset(mirror * 0.14f, 0.24f)
-        PreviewHandGesture.GRAB -> Offset(mirror * 0.18f, 0.34f)
-        PreviewHandGesture.OPEN_PALM -> Offset(mirror * 0.06f, 0.32f)
+        PreviewHandGesture.PINCH -> Offset(side * 0.21f, 0.27f)
+        PreviewHandGesture.GRAB -> Offset(side * 0.25f, 0.38f)
+        PreviewHandGesture.OPEN_PALM -> Offset(side * 0.14f, 0.36f)
     }
     val indexTip = when (gesture) {
-        PreviewHandGesture.PINCH -> Offset(mirror * 0.15f, 0.23f)
-        PreviewHandGesture.GRAB -> Offset(mirror * 0.20f, 0.31f)
-        PreviewHandGesture.OPEN_PALM -> Offset(mirror * 0.14f, 0.14f)
+        PreviewHandGesture.PINCH -> Offset(side * 0.22f, 0.26f)
+        PreviewHandGesture.GRAB -> Offset(side * 0.27f, 0.35f)
+        PreviewHandGesture.OPEN_PALM -> Offset(side * 0.22f, 0.19f)
     }
 
     val fingerTips = listOf(
         thumbTip,
         indexTip,
-        Offset(mirror * (0.22f + 0.02f * fingerSpread), 0.13f + (1f - fingerSpread) * 0.20f),
-        Offset(mirror * (0.29f + 0.03f * fingerSpread), 0.17f + (1f - fingerSpread) * 0.18f),
-        Offset(mirror * (0.35f + 0.04f * fingerSpread), 0.24f + (1f - fingerSpread) * 0.14f),
+        Offset(side * (0.29f + 0.02f * fingerSpread), 0.18f + (1f - fingerSpread) * 0.19f),
+        Offset(side * (0.36f + 0.03f * fingerSpread), 0.22f + (1f - fingerSpread) * 0.17f),
+        Offset(side * (0.42f + 0.03f * fingerSpread), 0.29f + (1f - fingerSpread) * 0.13f),
     )
 
     val wristPt = project(wrist.x, wrist.y)
     val palmPt = project(palm.x, palm.y)
-    val boneColor = Color(0xFF72C39F).copy(alpha = 0.8f)
-    val jointColor = Color(0xFFCDEEE0)
 
-    drawLine(boneColor, wristPt, palmPt, strokeWidth = 2f, cap = StrokeCap.Round)
-    drawCircle(jointColor, radius = 3f, center = wristPt)
-    drawCircle(jointColor, radius = 3f, center = palmPt)
+    // Distinct Left (cool sky blue) vs Right (emerald mint) controller colors
+    val boneColor = if (isRightHand) {
+        Color(0xFF34D399).copy(alpha = 0.88f)
+    } else {
+        Color(0xFF60A5FA).copy(alpha = 0.88f)
+    }
+    val jointColor = if (isRightHand) Color(0xFFD1FAE5) else Color(0xFFDBEAFE)
+    val ringColor = if (isRightHand) Color(0xFF10B981) else Color(0xFF3B82F6)
+    val triggerGold = Color(0xFFF59E0B)
+    val triggerGoldSoft = Color(0xFFFDE68A)
+
+    // Wrist OpenXR controller badge halo + vector 'L' or 'R' letter
+    drawCircle(
+        color = Color(0xCC111827),
+        radius = 8.5f,
+        center = wristPt,
+    )
+    drawCircle(
+        color = ringColor,
+        radius = 8.5f,
+        center = wristPt,
+        style = Stroke(width = 1.8f),
+    )
+    drawHandSideGlyph(center = wristPt, isRightHand = isRightHand, color = jointColor)
+
+    // Grip ring around palm when grabbing
+    if (gesture == PreviewHandGesture.GRAB && middlePinchGrip) {
+        drawCircle(
+            color = Color(0xFFA78BFA).copy(alpha = 0.35f),
+            radius = 12f,
+            center = palmPt,
+        )
+        drawCircle(
+            color = Color(0xFFC4B5FD),
+            radius = 12f,
+            center = palmPt,
+            style = Stroke(width = 1.6f),
+        )
+    }
+
+    drawLine(boneColor, wristPt, palmPt, strokeWidth = 2.0f, cap = StrokeCap.Round)
+    drawCircle(jointColor, radius = 2.8f, center = palmPt)
 
     fingerTips.forEachIndexed { idx, tip ->
         val mid = Offset((palm.x + tip.x) * 0.5f, (palm.y + tip.y) * 0.5f)
         val midPt = project(mid.x, mid.y)
         val tipPt = project(tip.x, tip.y)
-        drawLine(boneColor, palmPt, midPt, strokeWidth = 1.8f, cap = StrokeCap.Round)
-        drawLine(boneColor, midPt, tipPt, strokeWidth = 1.6f, cap = StrokeCap.Round)
-        drawCircle(jointColor, radius = 2.4f, center = midPt)
-        val isPinchPoint = gesture == PreviewHandGesture.PINCH && (idx == 0 || idx == 1)
+        val isPinchTrigger = gesture == PreviewHandGesture.PINCH && pinchToClick && (idx == 0 || idx == 1)
+        val isMiddleGrip = gesture == PreviewHandGesture.GRAB && middlePinchGrip && idx == 2
+
+        drawLine(
+            color = if (isPinchTrigger) triggerGold else boneColor,
+            start = palmPt,
+            end = midPt,
+            strokeWidth = if (isPinchTrigger) 2.2f else 1.7f,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = if (isPinchTrigger) triggerGold else boneColor,
+            start = midPt,
+            end = tipPt,
+            strokeWidth = if (isPinchTrigger) 2.1f else 1.5f,
+            cap = StrokeCap.Round,
+        )
+        drawCircle(jointColor, radius = 2.1f, center = midPt)
         drawCircle(
-            color = if (isPinchPoint) Color(0xFFE4B46A) else jointColor,
-            radius = if (isPinchPoint) 3.8f else 2.5f,
+            color = when {
+                isPinchTrigger -> triggerGoldSoft
+                isMiddleGrip -> Color(0xFFC4B5FD)
+                else -> jointColor
+            },
+            radius = if (isPinchTrigger) 3.6f else 2.3f,
             center = tipPt,
         )
     }
 
-    if (gesture != PreviewHandGesture.GRAB) {
-        val indexPt = project(indexTip.x, indexTip.y)
-        val targetPt = project(0f, 0f)
+    // Pinch = Trigger Click burst halo & independent Left / Right aim laser ray
+    val pinchPt = project((thumbTip.x + indexTip.x) * 0.5f, (thumbTip.y + indexTip.y) * 0.5f)
+    val aimTarget = project(side * 0.14f, -0.02f)
+
+    if (gesture == PreviewHandGesture.PINCH && pinchToClick) {
+        // Trigger click burst ring at thumb+index contact
+        drawCircle(
+            color = triggerGold.copy(alpha = 0.28f),
+            radius = 11f,
+            center = pinchPt,
+        )
+        drawCircle(
+            color = triggerGoldSoft,
+            radius = 6f,
+            center = pinchPt,
+            style = Stroke(width = 1.6f),
+        )
+        // Active golden trigger laser ray
         drawLine(
-            color = if (gesture == PreviewHandGesture.PINCH) Color(0xFFE4B46A).copy(alpha = 0.7f)
-            else Color(0xFF93C5FD).copy(alpha = 0.35f),
-            start = indexPt,
-            end = targetPt,
-            strokeWidth = if (gesture == PreviewHandGesture.PINCH) 1.8f else 1.1f,
+            color = triggerGold.copy(alpha = 0.85f),
+            start = pinchPt,
+            end = aimTarget,
+            strokeWidth = 2.0f,
             cap = StrokeCap.Round,
         )
+        // Target hit ring on the spatial panel
+        drawCircle(
+            color = triggerGold.copy(alpha = 0.35f),
+            radius = 7f,
+            center = aimTarget,
+        )
+        drawCircle(
+            color = triggerGoldSoft,
+            radius = 3.5f,
+            center = aimTarget,
+        )
+    } else if (gesture == PreviewHandGesture.OPEN_PALM) {
+        val indexPt = project(indexTip.x, indexTip.y)
+        drawLine(
+            color = ringColor.copy(alpha = 0.42f),
+            start = indexPt,
+            end = aimTarget,
+            strokeWidth = 1.1f,
+            cap = StrokeCap.Round,
+        )
+        drawCircle(
+            color = ringColor.copy(alpha = 0.65f),
+            radius = 2.6f,
+            center = aimTarget,
+            style = Stroke(width = 1.2f),
+        )
     }
+}
+
+private fun DrawScope.drawHandSideGlyph(
+    center: Offset,
+    isRightHand: Boolean,
+    color: Color,
+) {
+    val s = 3.4f
+    val path = Path().apply {
+        if (!isRightHand) {
+            // Crisp vector 'L'
+            moveTo(center.x - s * 0.55f, center.y - s)
+            lineTo(center.x - s * 0.55f, center.y + s)
+            lineTo(center.x + s * 0.7f, center.y + s)
+        } else {
+            // Crisp vector 'R'
+            moveTo(center.x - s * 0.6f, center.y + s)
+            lineTo(center.x - s * 0.6f, center.y - s)
+            lineTo(center.x + s * 0.45f, center.y - s)
+            lineTo(center.x + s * 0.65f, center.y - s * 0.5f)
+            lineTo(center.x + s * 0.45f, center.y)
+            lineTo(center.x - s * 0.6f, center.y)
+            moveTo(center.x + s * 0.05f, center.y)
+            lineTo(center.x + s * 0.68f, center.y + s)
+        }
+    }
+    drawPath(
+        path = path,
+        color = color,
+        style = Stroke(width = 1.5f, cap = StrokeCap.Round),
+    )
 }
 
 private fun applyBarrelWarp(

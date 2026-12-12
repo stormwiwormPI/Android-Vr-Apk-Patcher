@@ -3,6 +3,7 @@ package com.example.patcher
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import com.example.model.AbiCompatibilityMode
 import com.example.model.ApkInspectResult
 import com.example.model.CompatibilityDiagnostic
 import com.example.model.ManifestPatchDiff
@@ -24,9 +25,9 @@ import java.util.zip.ZipFile
 
 /**
  * End-to-end Android APK / Split Bundle (.apk, .apks, .xapk) inspection, binary
- * AndroidManifest.xml patching, OpenXR & curved SBS shader injection, zipalign (4B/16KB),
- * and v1+v2 signing engine with dedicated Unity, Unreal Engine (UE4/UE5), Godot, and
- * Meta Quest VR game compatibility safeguards.
+ * AndroidManifest.xml patching, ARM/armeabi-v7a ABI normalization, Unity boot.config
+ * safe phone launch patching, OpenXR & curved SBS shader injection, zipalign (4B/16KB),
+ * and v1+v2 signing engine.
  */
 class ApkPatcherEngine(private val context: Context) {
 
@@ -52,6 +53,98 @@ class ApkPatcherEngine(private val context: Context) {
         ".mp3",
         ".m4a",
     )
+
+    companion object {
+        private val CORE_ENGINE_LIBS = setOf(
+            "libunity.so",
+            "libmain.so",
+            "libil2cpp.so",
+            "libue4.so",
+            "libunreal.so",
+            "libgodot_android.so",
+        )
+
+        /**
+         * Resolves which native ABI folders under `lib/<abi>/` should be included in the patched APK.
+         *
+         * Prevents the classic Android/Unity `UnsatisfiedLinkError` crash where a game has core engine
+         * `.so` libraries in `armeabi-v7a` alongside an incomplete/orphan `arm64-v8a` folder (or vice
+         * versa), which otherwise tricks Android into booting in the wrong bitness and crashing on launch.
+         */
+        internal fun resolveAllowedAbis(
+            libsByAbi: Map<String, Set<String>>,
+            mode: AbiCompatibilityMode,
+        ): Set<String> {
+            if (libsByAbi.isEmpty()) return emptySet()
+
+            // Determine which ABIs actually contain the game's core engine library (if this is a game)
+            val abisWithCoreEngine = libsByAbi.filterValues { libs ->
+                libs.any { it.lowercase(Locale.US) in CORE_ENGINE_LIBS || it.lowercase(Locale.US).startsWith("libgodot") }
+            }.keys
+
+            val completeAbis = if (abisWithCoreEngine.isNotEmpty()) abisWithCoreEngine else libsByAbi.keys
+
+            return when (mode) {
+                AbiCompatibilityMode.FORCE_ARMEABI_V7A -> {
+                    when {
+                        "armeabi-v7a" in completeAbis -> setOf("armeabi-v7a")
+                        "armeabi" in completeAbis -> setOf("armeabi")
+                        else -> completeAbis
+                    }
+                }
+                AbiCompatibilityMode.PREFER_ARM64 -> {
+                    when {
+                        "arm64-v8a" in completeAbis -> setOf("arm64-v8a")
+                        else -> completeAbis
+                    }
+                }
+                AbiCompatibilityMode.AUTO_ALL_ARM -> {
+                    val armComplete = completeAbis.filter {
+                        it == "arm64-v8a" || it == "armeabi-v7a" || it == "armeabi"
+                    }.toSet()
+                    if (armComplete.isNotEmpty()) armComplete else completeAbis
+                }
+            }
+        }
+
+        /**
+         * Safely patches Unity's `assets/bin/Data/boot.config` to disable hard VR startup init
+         * (`vr-enabled=1` -> `vr-enabled=0` and strips `xr-boot-settings=`) so Unity VR games
+         * don't abort in `VRDevice::Initialize` when launched on a standard phone without Meta Horizon OS.
+         */
+        internal fun patchUnityBootConfig(originalBytes: ByteArray): Pair<ByteArray, Boolean> {
+            val text = String(originalBytes, StandardCharsets.UTF_8)
+            var modified = false
+            val lines = text.split("\n").mapNotNull { rawLine ->
+                val trimmed = rawLine.trim()
+                val crSuffix = if (rawLine.endsWith("\r")) "\r" else ""
+                when {
+                    trimmed.startsWith("vr-enabled=", ignoreCase = true) && trimmed != "vr-enabled=0" -> {
+                        modified = true
+                        "vr-enabled=0$crSuffix"
+                    }
+                    trimmed.startsWith("xr-boot-settings=", ignoreCase = true) -> {
+                        modified = true
+                        null
+                    }
+                    else -> rawLine
+                }
+            }
+            if (!modified) return originalBytes to false
+            return lines.joinToString("\n").toByteArray(StandardCharsets.UTF_8) to true
+        }
+
+        internal fun isQuestXrSubsystemManifest(entryName: String): Boolean {
+            val lower = entryName.lowercase(Locale.US)
+            if (!lower.startsWith("assets/bin/data/unitysubsystems/")) return false
+            if (!lower.endsWith("unitysubsystemsmanifest.json")) return false
+            return lower.contains("oculus") ||
+                lower.contains("openxr") ||
+                lower.contains("meta") ||
+                lower.contains("vr") ||
+                lower.contains("xr")
+        }
+    }
 
     suspend fun inspectApk(importedFile: File, displayFileName: String): ApkInspectResult = withContext(Dispatchers.IO) {
         require(importedFile.exists() && importedFile.length() > 0) { "APK file does not exist or is empty." }
@@ -82,6 +175,7 @@ class ApkPatcherEngine(private val context: Context) {
             .removeSuffix(".apk")
             .removeSuffix(".apks")
             .removeSuffix(".xapk")
+            .removeSuffix(".apkm")
             .removeSuffix(".zip")
 
         val packageName = pkgInfo?.packageName ?: "unknown.package"
@@ -94,11 +188,13 @@ class ApkPatcherEngine(private val context: Context) {
         val minSdk = appInfo?.minSdkVersion ?: 24
         val targetSdk = appInfo?.targetSdkVersion ?: 34
 
-        val abis = linkedSetOf<String>()
+        val libsByAbi = linkedMapOf<String, MutableSet<String>>()
         var hasOpenXrLoader = false
         var hasOculusNative = false
+        var hasOculusPlatformSdk = false
         var hasUnityLib = false
         var hasUnityData = false
+        var hasUnitySubsystems = false
         var hasIl2Cpp = false
         var hasMono = false
         var hasUnreal5 = false
@@ -124,10 +220,17 @@ class ApkPatcherEngine(private val context: Context) {
 
                     if (lower.startsWith("lib/") && lower.endsWith(".so")) {
                         val parts = n.split("/")
-                        if (parts.size >= 3) abis.add(parts[1])
+                        if (parts.size >= 3) {
+                            val abi = parts[1]
+                            val soName = parts.last().lowercase(Locale.US)
+                            libsByAbi.getOrPut(abi) { linkedSetOf() }.add(soName)
+                        }
                         if (lower.contains("openxr")) hasOpenXrLoader = true
                         if (lower.contains("ovrplugin") || lower.contains("vrapi") || lower.contains("oculus")) {
                             hasOculusNative = true
+                        }
+                        if (lower.contains("ovrplatform") || lower.contains("meta.xr") || lower.contains("oculusxr")) {
+                            hasOculusPlatformSdk = true
                         }
                         if (lower.endsWith("/libunity.so") || lower.endsWith("/libmain.so")) hasUnityLib = true
                         if (lower.endsWith("/libil2cpp.so")) hasIl2Cpp = true
@@ -140,6 +243,7 @@ class ApkPatcherEngine(private val context: Context) {
                         if (lower.contains("pairip")) hasPairIp = true
                     } else if (lower.startsWith("assets/bin/data/")) {
                         hasUnityData = true
+                        if (isQuestXrSubsystemManifest(n)) hasUnitySubsystems = true
                     } else if (lower.startsWith("assets/") && (lower.endsWith(".pak") || lower.endsWith("main.obb.png") || lower.endsWith("ue4commandline.txt"))) {
                         hasUnrealPak = true
                     } else if (lower.startsWith("assets/") && lower.endsWith(".pck")) {
@@ -162,9 +266,17 @@ class ApkPatcherEngine(private val context: Context) {
         }
 
         val info = axmlInfo
+        val abis = libsByAbi.keys.toList()
         val isUnity = hasUnityLib || hasUnityData || (info?.hasUnityActivity == true)
         val isUnreal = hasUnreal5 || hasUnreal4 || hasUnrealPak || (info?.hasUnrealActivity == true)
         val isMetaQuestVr = hasOculusNative || hasOpenXrLoader || (info?.hasMetaQuestManifest == true)
+        val hasQuestExclusiveRuntime = hasOculusNative || hasOculusPlatformSdk || (hasOpenXrLoader && (info?.hasMetaQuestManifest == true || hasUnitySubsystems))
+
+        // Check if some ABI folders are missing core engine .so (e.g. armeabi-v7a has libunity.so, arm64-v8a doesn't)
+        val abisWithCore = libsByAbi.filterValues { libs ->
+            libs.any { it in CORE_ENGINE_LIBS || it.startsWith("libgodot") }
+        }.keys
+        val hasIncompleteAbiMix = abisWithCore.isNotEmpty() && abisWithCore.size < libsByAbi.size
 
         val hasExistingVrMeta = isMetaQuestVr || (info?.metaDataNames?.any {
             it.contains("vr", ignoreCase = true) ||
@@ -190,7 +302,6 @@ class ApkPatcherEngine(private val context: Context) {
             if (isMetaQuestVr) append(" • Meta/OpenXR")
         }
 
-        // Detect missing native splits (most common reason Unity/Unreal games crash immediately after launch!)
         val missingNativeSplits = !prepared.isSplitBundle && (
             ((isUnity && !hasUnityLib) || (isUnreal && !hasUnreal4 && !hasUnreal5)) ||
                 ((info?.isSplitRequired == true || info?.hasSplitsMeta == true) && abis.isEmpty())
@@ -200,12 +311,16 @@ class ApkPatcherEngine(private val context: Context) {
             isUnity = isUnity,
             isUnreal = isUnreal,
             isMetaQuestVr = isMetaQuestVr,
+            hasQuestExclusiveRuntime = hasQuestExclusiveRuntime,
             hasOpenXrLoader = hasOpenXrLoader,
             hasOculusNative = hasOculusNative,
+            hasUnitySubsystems = hasUnitySubsystems,
             prepared = prepared,
             missingNativeSplits = missingNativeSplits,
+            hasIncompleteAbiMix = hasIncompleteAbiMix,
+            abisWithCore = abisWithCore,
+            allAbis = abis,
             hasPairIp = hasPairIp,
-            abis = abis.toList(),
             axmlInfo = info,
         )
 
@@ -225,7 +340,7 @@ class ApkPatcherEngine(private val context: Context) {
             sizeBytes = totalInputSize,
             minSdk = minSdk,
             targetSdk = targetSdk,
-            nativeAbis = abis.toList(),
+            nativeAbis = abis,
             detectedEngine = engine,
             existingPermissions = manifestPermissions.distinct().sorted(),
             hasOpenXrLoader = hasOpenXrLoader,
@@ -240,6 +355,8 @@ class ApkPatcherEngine(private val context: Context) {
             splitSummary = prepared.summary,
             hasMissingNativeSplits = missingNativeSplits,
             hasPairIpProtection = hasPairIp,
+            hasQuestExclusiveRuntime = hasQuestExclusiveRuntime,
+            hasIncompleteAbiMix = hasIncompleteAbiMix,
             diagnostics = diagnostics,
         )
     }
@@ -248,12 +365,16 @@ class ApkPatcherEngine(private val context: Context) {
         isUnity: Boolean,
         isUnreal: Boolean,
         isMetaQuestVr: Boolean,
+        hasQuestExclusiveRuntime: Boolean,
         hasOpenXrLoader: Boolean,
         hasOculusNative: Boolean,
+        hasUnitySubsystems: Boolean,
         prepared: SplitApkMerger.ExtractedBundle,
         missingNativeSplits: Boolean,
+        hasIncompleteAbiMix: Boolean,
+        abisWithCore: Set<String>,
+        allAbis: List<String>,
         hasPairIp: Boolean,
-        abis: List<String>,
         axmlInfo: BinaryXmlPatcher.InspectInfo?,
     ): List<CompatibilityDiagnostic> {
         val list = mutableListOf<CompatibilityDiagnostic>()
@@ -262,7 +383,7 @@ class ApkPatcherEngine(private val context: Context) {
             list.add(
                 CompatibilityDiagnostic(
                     title = "Split APK bundle ready to merge",
-                    detail = "${prepared.summary}. Native libraries & asset packs will be merged into one standalone APK and split flags will be stripped.",
+                    detail = "${prepared.summary}. Native ARM libraries & asset packs will be merged into one standalone APK and split flags will be stripped.",
                     severity = WarningSeverity.INFO,
                 )
             )
@@ -278,10 +399,33 @@ class ApkPatcherEngine(private val context: Context) {
             )
         }
 
-        if (isMetaQuestVr) {
+        if (hasIncompleteAbiMix) {
+            val incomplete = allAbis.filterNot { it in abisWithCore }
+            list.add(
+                CompatibilityDiagnostic(
+                    title = "Mixed ARM ABI crash auto-fix active",
+                    detail = "Core engine libraries were found in ${abisWithCore.joinToString(", ")}, while ${incomplete.joinToString(", ")} is incomplete. XR Patcher will automatically prune the broken folder so Android boots the game cleanly without UnsatisfiedLinkError.",
+                    severity = WarningSeverity.INFO,
+                )
+            )
+        }
+
+        if (hasQuestExclusiveRuntime) {
+            list.add(
+                CompatibilityDiagnostic(
+                    title = "Meta Quest native VR runtime required",
+                    detail = "Detected Quest/OpenXR native libraries (${buildList {
+                        if (hasOculusNative) add("Oculus/OVRPlugin")
+                        if (hasOpenXrLoader) add("OpenXR Loader")
+                        if (hasUnitySubsystems) add("Unity XR Subsystems")
+                    }.joinToString(", ")}). Games built exclusively for Meta Horizon OS (like Gorilla Tag or Animal Company) depend on Quest's native OpenXR compositor & Oculus Platform services, which are absent on standard phones. Safe Phone Boot patches boot.config & XR subsystems for games with a 2D fallback, or use Quest HMD mode on a headset.",
+                    severity = WarningSeverity.WARNING,
+                )
+            )
+        } else if (isMetaQuestVr) {
             val fixes = mutableListOf<String>()
             if ((axmlInfo?.strictVrRequirementCount ?: 0) > 0) {
-                fixes.add("relaxes ${axmlInfo?.strictVrRequirementCount} strict VR/Quest hardware requirement(s)")
+                fixes.add("relaxes ${axmlInfo?.strictVrRequirementCount} strict VR/Quest requirement(s)")
             }
             if (axmlInfo?.missingPhoneLauncherCategory == true) {
                 fixes.add("adds a phone launcher icon")
@@ -289,15 +433,14 @@ class ApkPatcherEngine(private val context: Context) {
             if (axmlInfo?.hasVrOnlyModeMeta == true) {
                 fixes.add("softens vr_only -> dual")
             }
-            val fixText = if (fixes.isNotEmpty()) {
-                "Game-Safe mode automatically ${fixes.joinToString(", ")}."
-            } else {
-                "Native OpenXR/Oculus libraries detected (${if (hasOpenXrLoader) "OpenXR" else if (hasOculusNative) "Oculus VR" else "VR manifest"})."
-            }
             list.add(
                 CompatibilityDiagnostic(
-                    title = "Meta Quest / OpenXR VR package detected",
-                    detail = fixText,
+                    title = "Meta Quest / OpenXR manifest detected",
+                    detail = if (fixes.isNotEmpty()) {
+                        "Game-Safe mode automatically ${fixes.joinToString(", ")}."
+                    } else {
+                        "OpenXR/VR metadata detected."
+                    },
                     severity = WarningSeverity.INFO,
                 )
             )
@@ -306,7 +449,7 @@ class ApkPatcherEngine(private val context: Context) {
             list.add(
                 CompatibilityDiagnostic(
                     title = "$engineName crash protection active",
-                    detail = "Game-Safe mode preserves uncompressed game packs & 16KB-aligned native .so libraries, skips GearVR vr_only flags, and disables blocking startup permission dialogs.",
+                    detail = "Preserves uncompressed game data packs & 16KB-aligned ARM .so libraries, enables extractNativeLibs for 32/64-bit stability, skips GearVR vr_only flags, and disables blocking startup permission dialogs.",
                     severity = WarningSeverity.INFO,
                 )
             )
@@ -316,23 +459,33 @@ class ApkPatcherEngine(private val context: Context) {
             list.add(
                 CompatibilityDiagnostic(
                     title = "External OBB data detected",
-                    detail = "This bundle includes an .obb data file. Make sure the OBB remains in Android/obb/<package>/ after installing.",
+                    detail = "This bundle includes an .obb data file. Keep the OBB in Android/obb/<package>/ after installing.",
                     severity = WarningSeverity.WARNING,
                 )
             )
         }
 
-        if (abis.isNotEmpty()) {
+        if (allAbis.isNotEmpty()) {
             val deviceAbis = try {
                 Build.SUPPORTED_ABIS?.toList().orEmpty()
             } catch (_: Throwable) {
                 emptyList()
             }
-            if (deviceAbis.isNotEmpty() && abis.none { it in deviceAbis }) {
+            val supports32Bit = try {
+                Build.SUPPORTED_32_BIT_ABIS?.isNotEmpty() ?: true
+            } catch (_: Throwable) {
+                true
+            }
+            if (deviceAbis.isNotEmpty() && allAbis.none { it in deviceAbis }) {
+                val isArm32Only = allAbis.all { it == "armeabi-v7a" || it == "armeabi" } && !supports32Bit
                 list.add(
                     CompatibilityDiagnostic(
-                        title = "CPU architecture mismatch",
-                        detail = "APK only contains ${abis.joinToString(", ")}, while this device supports ${deviceAbis.joinToString(", ")}.",
+                        title = if (isArm32Only) "32-bit armeabi-v7a game on 64-bit-only phone" else "CPU architecture mismatch",
+                        detail = if (isArm32Only) {
+                            "This game only ships 32-bit ARM (armeabi-v7a) binaries, but this phone's CPU only supports 64-bit (${deviceAbis.joinToString(", ")}). You can still patch & export it for a 32-bit-capable device, or import an arm64-v8a build."
+                        } else {
+                            "APK contains ${allAbis.joinToString(", ")}, while this device supports ${deviceAbis.joinToString(", ")}."
+                        },
                         severity = WarningSeverity.CRITICAL,
                     )
                 )
@@ -361,11 +514,11 @@ class ApkPatcherEngine(private val context: Context) {
             PatchStepLog(
                 id = "extract",
                 title = if (inspectResult.isSplitBundle) "Read & Merge Split APKs" else "Read APK Archive",
-                detail = "Indexing entries & preserving 16KB native library alignment",
+                detail = "Indexing entries, normalizing ARM ABIs & preserving 16KB alignment",
                 status = StepStatus.RUNNING,
             ),
             PatchStepLog("manifest", "Patch Binary AndroidManifest.xml", "Applying engine-safe OpenXR permissions, features & VR metadata", StepStatus.PENDING),
-            PatchStepLog("assets", "Inject VR Optics & GLSL Shaders", "Writing barrel curvature shader & OpenXR bridge profile", StepStatus.PENDING),
+            PatchStepLog("assets", "Inject VR Optics & Engine Fixes", "Writing curved SBS shader, OpenXR profile & Unity boot fixes", StepStatus.PENDING),
             PatchStepLog("sign", "Zipalign & Sign (APK v1 + v2)", "RSA-2048 X.509 signing block & 4B / 16KB alignment", StepStatus.PENDING),
             PatchStepLog("verify", "Verify Output Package", "Checking PackageManager parser & v2 signature block", StepStatus.PENDING),
         )
@@ -389,13 +542,36 @@ class ApkPatcherEngine(private val context: Context) {
         try {
             val baseZip = ZipFile(sourceApk).also { openZips.add(it) }
             val extraSplitZips = splitFiles.map { ZipFile(it).also { z -> openZips.add(z) } }
+            val allZips = listOf(baseZip) + extraSplitZips
+
+            // Pass 1: Build complete ABI map across all splits so we can prune broken/orphan ABI folders
+            val libsByAbi = linkedMapOf<String, MutableSet<String>>()
+            for (z in allZips) {
+                val en = z.entries()
+                while (en.hasMoreElements()) {
+                    val name = en.nextElement().name
+                    val lower = name.lowercase(Locale.US)
+                    if (lower.startsWith("lib/") && lower.endsWith(".so")) {
+                        val parts = name.split("/")
+                        if (parts.size >= 3) {
+                            libsByAbi.getOrPut(parts[1]) { linkedSetOf() }.add(parts.last().lowercase(Locale.US))
+                        }
+                    }
+                }
+            }
+            val allowedAbis = resolveAllowedAbis(libsByAbi, config.abiMode)
+            val prunedAbis = libsByAbi.keys - allowedAbis
 
             val entrySources = mutableListOf<ApkSigner.ApkEntrySource>()
             val seenNames = HashSet<String>()
             var originalManifestBytes: ByteArray? = null
+            var patchedBootConfig = false
+            var bypassedXrSubsystems = 0
 
-            // Force .so libraries to STORED + 16KB alignment when extractNativeLibs != true or split-merged
-            val forceStoreNativeLibs = inspectResult.extractNativeLibs != true || inspectResult.isSplitBundle
+            val isSafeUniversal = config.compatibilityMode == VrCompatibilityMode.SAFE_UNIVERSAL
+            val applyUnityPhoneBootFix = isSafeUniversal && config.bypassUnityXrBootCrash && inspectResult.isUnityGame
+            // Always store native .so uncompressed + 16KB aligned (works with both extractNativeLibs=true and false!)
+            val forceStoreNativeLibs = true
 
             fun collectEntriesFromZip(zip: ZipFile, isBase: Boolean) {
                 val enumEntries = zip.entries()
@@ -414,17 +590,47 @@ class ApkPatcherEngine(private val context: Context) {
                         continue
                     }
 
-                    // Skip duplicate resources.arsc / stamp files from secondary splits
                     if (!isBase && name == "resources.arsc") continue
-                    if (!seenNames.add(name)) continue
 
                     val lower = name.lowercase(Locale.US)
                     val isNativeSo = lower.startsWith("lib/") && lower.endsWith(".so")
-                    val isGameNoCompress = noCompressGameExtensions.any { lower.endsWith(it) }
+                    if (isNativeSo && allowedAbis.isNotEmpty()) {
+                        val parts = name.split("/")
+                        if (parts.size >= 3 && parts[1] !in allowedAbis) {
+                            continue
+                        }
+                    }
+
+                    // In Safe Phone Boot mode, bypass Quest-only UnitySubsystems manifests that abort on phones
+                    if (applyUnityPhoneBootFix && isQuestXrSubsystemManifest(name)) {
+                        bypassedXrSubsystems++
+                        continue
+                    }
+
+                    if (!seenNames.add(name)) continue
+
+                    // Patch Unity boot.config safely when in Safe Phone Boot mode
+                    if (applyUnityPhoneBootFix && lower == "assets/bin/data/boot.config") {
+                        val orig = zip.getInputStream(e).use { it.readBytes() }
+                        val (updated, didChange) = patchUnityBootConfig(orig)
+                        if (didChange) patchedBootConfig = true
+                        entrySources.add(
+                            ApkSigner.ApkEntrySource.Memory(
+                                name = name,
+                                bytes = updated,
+                                stored = e.method == ZipEntry.STORED,
+                                alignment = 4,
+                            )
+                        )
+                        continue
+                    }
+
+                    val isUnityDataPack = lower.startsWith("assets/bin/data/")
+                    val isGameNoCompress = isUnityDataPack || noCompressGameExtensions.any { lower.endsWith(it) }
                     val shouldStore = e.method == ZipEntry.STORED ||
                         name == "resources.arsc" ||
                         (isNativeSo && forceStoreNativeLibs) ||
-                        (isGameNoCompress && (e.method == ZipEntry.STORED || !isBase))
+                        (isGameNoCompress && !isBase)
 
                     entrySources.add(
                         ApkSigner.ApkEntrySource.FromZip(
@@ -446,14 +652,15 @@ class ApkPatcherEngine(private val context: Context) {
             val manifestBytes = originalManifestBytes
                 ?: error("AndroidManifest.xml was not found inside the imported APK.")
 
-            val mergeNote = if (extraSplitZips.isNotEmpty()) {
-                "merged ${1 + extraSplitZips.size} splits, "
-            } else {
-                ""
+            val detailParts = buildList {
+                add("${entrySources.size + 1} entries")
+                if (extraSplitZips.isNotEmpty()) add("merged ${1 + extraSplitZips.size} splits")
+                if (allowedAbis.isNotEmpty()) add("ABI: ${allowedAbis.joinToString("+")}")
+                if (prunedAbis.isNotEmpty()) add("pruned ${prunedAbis.joinToString(",")}")
             }
             steps[0] = steps[0].copy(
                 status = StepStatus.SUCCESS,
-                detail = "Indexed ${entrySources.size + 1} entries (${mergeNote}streaming mode)",
+                detail = detailParts.joinToString(" • "),
             )
             steps[1] = steps[1].copy(status = StepStatus.RUNNING)
             emit()
@@ -470,6 +677,7 @@ class ApkPatcherEngine(private val context: Context) {
             patchedManifest = manifestOut
 
             val extraFixNotes = buildList {
+                if (manifestOut.forcedExtractNativeLibs) add("extractNativeLibs=true")
                 if (manifestOut.relaxedVrRequirementCount > 0) add("relaxed ${manifestOut.relaxedVrRequirementCount} VR reqs")
                 if (manifestOut.addedLauncherCategory) add("added launcher icon")
                 if (manifestOut.softenedVrOnlyMode) add("vr_only→dual")
@@ -483,7 +691,6 @@ class ApkPatcherEngine(private val context: Context) {
                     "+${manifestOut.addedMetaData.size} meta$fixSuffix",
             )
 
-            // Put patched AndroidManifest.xml first in the APK
             entrySources.add(
                 0,
                 ApkSigner.ApkEntrySource.Memory(
@@ -500,6 +707,7 @@ class ApkPatcherEngine(private val context: Context) {
             val vrProfileAsset = "assets/openxr_patch/vr_profile.json"
             val shaderAsset = "assets/openxr_patch/sbs_barrel_distortion.glsl"
             val runtimeAsset = "assets/openxr_patch/openxr_runtime_layer.json"
+            val handBindingsAsset = "assets/openxr_patch/dual_hand_controller_bindings.json"
 
             entrySources.add(
                 ApkSigner.ApkEntrySource.Memory(
@@ -509,6 +717,17 @@ class ApkPatcherEngine(private val context: Context) {
                 )
             )
             injectedAssetPaths.add(vrProfileAsset)
+
+            if (config.enableHandTracking) {
+                entrySources.add(
+                    ApkSigner.ApkEntrySource.Memory(
+                        name = handBindingsAsset,
+                        bytes = buildDualHandControllerBindingsJson(config).toByteArray(StandardCharsets.UTF_8),
+                        stored = false,
+                    )
+                )
+                injectedAssetPaths.add(handBindingsAsset)
+            }
 
             if (config.enableSplitScreen) {
                 entrySources.add(
@@ -532,9 +751,14 @@ class ApkPatcherEngine(private val context: Context) {
                 injectedAssetPaths.add(runtimeAsset)
             }
 
+            val unityNotes = buildList {
+                if (patchedBootConfig) add("boot.config vr-enabled=0")
+                if (bypassedXrSubsystems > 0) add("bypassed $bypassedXrSubsystems XR subsystem(s)")
+            }
+            val unitySuffix = if (unityNotes.isNotEmpty()) " • ${unityNotes.joinToString(", ")}" else ""
             steps[2] = steps[2].copy(
                 status = StepStatus.SUCCESS,
-                detail = "Prepared ${injectedAssetPaths.size} OpenXR & curved SBS shader assets",
+                detail = "Prepared ${injectedAssetPaths.size} OpenXR & SBS shader assets$unitySuffix",
             )
 
             // Step 4: Stream, Zipalign (4B/16KB) & Sign (APK v1 + v2)
@@ -619,7 +843,6 @@ class ApkPatcherEngine(private val context: Context) {
 
     private fun isSignatureEntry(name: String): Boolean {
         val upper = name.uppercase(Locale.US)
-        // Strip Google Play SourceStamp marker when re-signing to avoid stamp mismatch errors
         if (upper == "STAMP-CERT-SHA256") return true
         if (!upper.startsWith("META-INF/")) return false
         return upper == "META-INF/MANIFEST.MF" ||
@@ -647,8 +870,6 @@ class ApkPatcherEngine(private val context: Context) {
             boolMeta.add("openxr.patcher.enabled" to true)
             meta.add("openxr.patcher.compat_mode" to config.compatibilityMode.name.lowercase(Locale.US))
 
-            // Only inject Oculus/GearVR headset flags in Headset Native mode so standard
-            // Unity / Unreal / Godot games without libovrplugin.so never abort on launch!
             if (isHeadsetNative) {
                 perms.add("org.khronos.openxr.permission.OPENXR_SYSTEM")
                 meta.add("com.oculus.supportedDevices" to "all")
@@ -669,7 +890,12 @@ class ApkPatcherEngine(private val context: Context) {
                 meta.add("com.oculus.handtracking.version" to "V2.0")
             }
             meta.add("openxr.patcher.hand_frequency" to config.handTrackingMode.metaValue)
-            boolMeta.add("openxr.patcher.hand_pinch_click" to config.pinchToClick)
+            boolMeta.add("openxr.patcher.dual_hand_controllers" to config.dualHandControllers)
+            boolMeta.add("openxr.patcher.pinch_is_trigger_click" to config.pinchToClick)
+            boolMeta.add("openxr.patcher.middle_pinch_grip" to config.middlePinchGrip)
+            meta.add("openxr.patcher.pinch_threshold" to String.format(Locale.US, "%.2f", config.pinchTriggerThreshold))
+            meta.add("openxr.patcher.left_hand_path" to "/user/hand/left")
+            meta.add("openxr.patcher.right_hand_path" to "/user/hand/right")
         }
 
         if (config.enableGyroscope) {
@@ -690,7 +916,6 @@ class ApkPatcherEngine(private val context: Context) {
             boolMeta.add("openxr.patcher.chromatic_fix" to config.chromaticAberrationFix)
         }
 
-        // Prevent UnityPlayer from blocking/crashing at boot while auto-requesting added permissions
         if (inspectResult.isUnityGame) {
             boolMeta.add("unityplayer.SkipPermissionsDialog" to true)
         }
@@ -701,11 +926,10 @@ class ApkPatcherEngine(private val context: Context) {
             metaData = meta,
             booleanMetaData = boolMeta,
             stripSplitFlags = inspectResult.isSplitBundle,
-            // Always relax strict VR/Oculus required="true" features & libraries so Meta VR games install cleanly
             relaxVrRequirements = true,
-            // In Game-Safe mode, ensure Meta Quest VR-only apps get a phone LAUNCHER icon and soften vr_only -> dual
             ensureLauncherCategory = !isHeadsetNative,
             softenVrOnlyMode = !isHeadsetNative,
+            forceExtractNativeLibs = config.forceExtractNativeLibs,
         )
     }
 
@@ -716,6 +940,7 @@ class ApkPatcherEngine(private val context: Context) {
             put("targetVersion", inspect.versionName)
             put("detectedEngine", inspect.detectedEngine)
             put("compatibilityMode", config.compatibilityMode.name)
+            put("abiMode", config.abiMode.name)
             put("openxr", JSONObject().apply {
                 put("enabled", config.enableOpenXr)
                 put("forceVrOnlyMode", config.compatibilityMode == VrCompatibilityMode.HEADSET_NATIVE && config.forceVrOnlyMode)
@@ -723,9 +948,29 @@ class ApkPatcherEngine(private val context: Context) {
             })
             put("handTracking", JSONObject().apply {
                 put("enabled", config.enableHandTracking)
+                put("dualControllerEmulation", config.dualHandControllers)
+                put("separateLeftAndRightHands", config.dualHandControllers)
                 put("frequency", config.handTrackingMode.metaValue)
-                put("pinchToClick", config.pinchToClick)
-                put("extension", "XR_EXT_hand_tracking")
+                put("pinchIsTriggerClick", config.pinchToClick)
+                put("pinchTriggerThreshold", config.pinchTriggerThreshold.toDouble())
+                put("middlePinchGrip", config.middlePinchGrip)
+                put("extensions", org.json.JSONArray(listOf("XR_EXT_hand_tracking", "XR_EXT_hand_interaction")))
+                put("leftController", JSONObject().apply {
+                    put("hand", "XR_HAND_LEFT_EXT")
+                    put("handedness", "LEFT")
+                    put("subactionPath", "/user/hand/left")
+                    put("pinchTriggerAction", "/user/hand/left/input/trigger/value")
+                    put("pinchClickAction", "/user/hand/left/input/select/click")
+                    put("gripAction", "/user/hand/left/input/squeeze/value")
+                })
+                put("rightController", JSONObject().apply {
+                    put("hand", "XR_HAND_RIGHT_EXT")
+                    put("handedness", "RIGHT")
+                    put("subactionPath", "/user/hand/right")
+                    put("pinchTriggerAction", "/user/hand/right/input/trigger/value")
+                    put("pinchClickAction", "/user/hand/right/input/select/click")
+                    put("gripAction", "/user/hand/right/input/squeeze/value")
+                })
             })
             put("gyroscope", JSONObject().apply {
                 put("enabled", config.enableGyroscope)
@@ -747,6 +992,46 @@ class ApkPatcherEngine(private val context: Context) {
         return root.toString(2)
     }
 
+    private fun buildDualHandControllerBindingsJson(config: VrPatchConfig): String {
+        fun handControllerObj(side: String, xrHand: String): JSONObject {
+            val base = "/user/hand/$side"
+            return JSONObject().apply {
+                put("handedness", side.uppercase(Locale.US))
+                put("xrHand", xrHand)
+                put("subactionPath", base)
+                put("emulateTouchController", config.dualHandControllers)
+                put("poses", JSONObject().apply {
+                    put("aim", "$base/input/aim/pose")
+                    put("grip", "$base/input/grip/pose")
+                    put("pinch", "$base/input/pinch_ext/pose")
+                    put("poke", "$base/input/poke_ext/pose")
+                })
+                put("bindings", JSONObject().apply {
+                    put("index_thumb_pinch_to_trigger_value", if (config.pinchToClick) "$base/input/trigger/value" else "")
+                    put("index_thumb_pinch_to_trigger_click", if (config.pinchToClick) "$base/input/select/click" else "")
+                    put("index_thumb_pinch_threshold", config.pinchTriggerThreshold.toDouble())
+                    put("middle_thumb_pinch_to_grip", if (config.middlePinchGrip) "$base/input/squeeze/value" else "")
+                })
+            }
+        }
+
+        val root = JSONObject().apply {
+            put("schema", "xr_patcher.dual_hand_controllers.v1")
+            put("controllerCount", if (config.dualHandControllers) 2 else 1)
+            put("handednessClassifier", "anatomical_thumb_chirality_and_wrist_roll")
+            put("interactionProfiles", org.json.JSONArray(listOf(
+                "/interaction_profiles/ext/hand_interaction_ext",
+                "/interaction_profiles/oculus/touch_controller",
+                "/interaction_profiles/khr/simple_controller",
+            )))
+            put("controllers", org.json.JSONArray().apply {
+                put(handControllerObj("left", "XR_HAND_LEFT_EXT"))
+                put(handControllerObj("right", "XR_HAND_RIGHT_EXT"))
+            })
+        }
+        return root.toString(2)
+    }
+
     private fun buildOpenXrLayerJson(config: VrPatchConfig): String {
         val root = JSONObject().apply {
             put("file_format_version", "1.0.0")
@@ -754,9 +1039,11 @@ class ApkPatcherEngine(private val context: Context) {
                 put("name", "XR_APILAYER_XRPATCHER_mobile_vr_bridge")
                 put("api_version", "1.0")
                 put("implementation_version", "2")
-                put("description", "Universal OpenXR sensor, optical hand tracking & curved SBS stereo layer")
+                put("description", "Universal OpenXR sensor, dual Left/Right hand controllers (pinch=trigger) & curved SBS stereo layer")
                 put("compatibility_mode", config.compatibilityMode.name)
                 put("enable_hand_tracking", config.enableHandTracking)
+                put("dual_hand_controllers", config.dualHandControllers)
+                put("pinch_is_trigger_click", config.pinchToClick)
                 put("enable_gyro_fusion", config.enableGyroscope)
                 put("enable_sbs_barrel_warp", config.enableSplitScreen)
             })
@@ -815,6 +1102,7 @@ class ApkPatcherEngine(private val context: Context) {
     private fun buildConfigSummary(config: VrPatchConfig): String {
         val parts = mutableListOf<String>()
         parts.add(if (config.compatibilityMode == VrCompatibilityMode.HEADSET_NATIVE) "Quest HMD" else "Game-Safe")
+        if (config.abiMode != AbiCompatibilityMode.AUTO_ALL_ARM) parts.add(config.abiMode.label)
         if (config.enableOpenXr) parts.add("OpenXR")
         if (config.enableHandTracking) parts.add("Hands")
         if (config.enableGyroscope) parts.add(if (config.gyroDofMode.code.startsWith("6")) "6DoF Gyro" else "3DoF Gyro")

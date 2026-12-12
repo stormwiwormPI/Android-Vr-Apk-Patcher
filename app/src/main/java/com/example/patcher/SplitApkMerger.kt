@@ -172,12 +172,20 @@ object SplitApkMerger {
 
         val chosenAbiSplits = mutableListOf<File>()
         if (abiSplits.isNotEmpty()) {
-            // Pick highest-priority ABI matching this device; fallback to arm64-v8a or first available
-            val matched = preferredAbis.firstNotNullOfOrNull { pref ->
-                abiSplits.firstOrNull { it.first == pref }?.second
-            } ?: abiSplits.firstOrNull { it.first == "arm64-v8a" }?.second
-                ?: abiSplits.first().second
-            chosenAbiSplits.add(matched)
+            // Keep all ARM splits (arm64-v8a, armeabi-v7a, armeabi) so ApkPatcherEngine can apply
+            // the user's ABI mode and prune incomplete ABI directories safely.
+            val armSplits = abiSplits
+                .filter { (abi, _) -> abi == "arm64-v8a" || abi == "armeabi-v7a" || abi == "armeabi" }
+                .distinctBy { it.first }
+                .map { it.second }
+            if (armSplits.isNotEmpty()) {
+                chosenAbiSplits.addAll(armSplits)
+            } else {
+                val matched = preferredAbis.firstNotNullOfOrNull { pref ->
+                    abiSplits.firstOrNull { it.first == pref }?.second
+                } ?: abiSplits.first().second
+                chosenAbiSplits.add(matched)
+            }
         }
 
         return chosenAbiSplits + assetOrOtherSplits

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AbiCompatibilityMode
 import com.example.model.GyroDofMode
 import com.example.model.HandTrackingMode
 import com.example.model.ManifestPatchDiff
@@ -30,9 +31,15 @@ class PatchedApkRepository(private val context: Context) {
     private object PrefKeys {
         val ENABLE_OPENXR = booleanPreferencesKey("enable_openxr")
         val COMPAT_MODE = stringPreferencesKey("compat_mode")
+        val ABI_MODE = stringPreferencesKey("abi_mode")
+        val FORCE_EXTRACT_LIBS = booleanPreferencesKey("force_extract_native_libs")
+        val BYPASS_UNITY_XR_BOOT = booleanPreferencesKey("bypass_unity_xr_boot")
         val ENABLE_HANDS = booleanPreferencesKey("enable_hands")
+        val DUAL_HAND_CONTROLLERS = booleanPreferencesKey("dual_hand_controllers")
         val HAND_MODE = stringPreferencesKey("hand_mode")
         val PINCH_CLICK = booleanPreferencesKey("pinch_click")
+        val PINCH_THRESHOLD = floatPreferencesKey("pinch_threshold")
+        val MIDDLE_PINCH_GRIP = booleanPreferencesKey("middle_pinch_grip")
         val ENABLE_GYRO = booleanPreferencesKey("enable_gyro")
         val GYRO_MODE = stringPreferencesKey("gyro_mode")
         val GYRO_SENS = floatPreferencesKey("gyro_sens")
@@ -53,11 +60,19 @@ class PatchedApkRepository(private val context: Context) {
             compatibilityMode = p[PrefKeys.COMPAT_MODE]?.let { name ->
                 VrCompatibilityMode.entries.find { it.name == name }
             } ?: VrCompatibilityMode.SAFE_UNIVERSAL,
+            abiMode = p[PrefKeys.ABI_MODE]?.let { name ->
+                AbiCompatibilityMode.entries.find { it.name == name }
+            } ?: AbiCompatibilityMode.AUTO_ALL_ARM,
+            forceExtractNativeLibs = p[PrefKeys.FORCE_EXTRACT_LIBS] ?: true,
+            bypassUnityXrBootCrash = p[PrefKeys.BYPASS_UNITY_XR_BOOT] ?: true,
             enableHandTracking = p[PrefKeys.ENABLE_HANDS] ?: true,
+            dualHandControllers = p[PrefKeys.DUAL_HAND_CONTROLLERS] ?: true,
             handTrackingMode = p[PrefKeys.HAND_MODE]?.let { name ->
                 HandTrackingMode.entries.find { it.name == name }
             } ?: HandTrackingMode.HIGH,
             pinchToClick = p[PrefKeys.PINCH_CLICK] ?: true,
+            pinchTriggerThreshold = p[PrefKeys.PINCH_THRESHOLD] ?: 0.72f,
+            middlePinchGrip = p[PrefKeys.MIDDLE_PINCH_GRIP] ?: true,
             enableGyroscope = p[PrefKeys.ENABLE_GYRO] ?: true,
             gyroDofMode = p[PrefKeys.GYRO_MODE]?.let { name ->
                 GyroDofMode.entries.find { it.name == name }
@@ -79,9 +94,15 @@ class PatchedApkRepository(private val context: Context) {
         context.xrPrefsDataStore.edit { p ->
             p[PrefKeys.ENABLE_OPENXR] = config.enableOpenXr
             p[PrefKeys.COMPAT_MODE] = config.compatibilityMode.name
+            p[PrefKeys.ABI_MODE] = config.abiMode.name
+            p[PrefKeys.FORCE_EXTRACT_LIBS] = config.forceExtractNativeLibs
+            p[PrefKeys.BYPASS_UNITY_XR_BOOT] = config.bypassUnityXrBootCrash
             p[PrefKeys.ENABLE_HANDS] = config.enableHandTracking
+            p[PrefKeys.DUAL_HAND_CONTROLLERS] = config.dualHandControllers
             p[PrefKeys.HAND_MODE] = config.handTrackingMode.name
             p[PrefKeys.PINCH_CLICK] = config.pinchToClick
+            p[PrefKeys.PINCH_THRESHOLD] = config.pinchTriggerThreshold
+            p[PrefKeys.MIDDLE_PINCH_GRIP] = config.middlePinchGrip
             p[PrefKeys.ENABLE_GYRO] = config.enableGyroscope
             p[PrefKeys.GYRO_MODE] = config.gyroDofMode.name
             p[PrefKeys.GYRO_SENS] = config.gyroSensitivity

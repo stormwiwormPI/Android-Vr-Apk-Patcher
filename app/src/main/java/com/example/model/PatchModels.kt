@@ -22,6 +22,21 @@ enum class VrCompatibilityMode(val label: String, val description: String) {
     ),
 }
 
+enum class AbiCompatibilityMode(val label: String, val description: String) {
+    AUTO_ALL_ARM(
+        label = "Auto (All ARM)",
+        description = "Keeps complete arm64-v8a & armeabi-v7a libraries and removes broken/partial ABI folders that cause launch crashes.",
+    ),
+    FORCE_ARMEABI_V7A(
+        label = "32-bit armeabi-v7a",
+        description = "Forces 32-bit ARM mode when available (fixes mixed-ABI crashes on older Unity & ARMv7 games).",
+    ),
+    PREFER_ARM64(
+        label = "64-bit arm64-v8a",
+        description = "Keeps 64-bit arm64-v8a libraries for modern 64-bit-only Android phones.",
+    ),
+}
+
 enum class WarningSeverity {
     INFO,
     WARNING,
@@ -37,9 +52,15 @@ data class CompatibilityDiagnostic(
 data class VrPatchConfig(
     val enableOpenXr: Boolean = true,
     val compatibilityMode: VrCompatibilityMode = VrCompatibilityMode.SAFE_UNIVERSAL,
+    val abiMode: AbiCompatibilityMode = AbiCompatibilityMode.AUTO_ALL_ARM,
+    val forceExtractNativeLibs: Boolean = true,
+    val bypassUnityXrBootCrash: Boolean = true,
     val enableHandTracking: Boolean = true,
+    val dualHandControllers: Boolean = true,
     val handTrackingMode: HandTrackingMode = HandTrackingMode.HIGH,
     val pinchToClick: Boolean = true,
+    val pinchTriggerThreshold: Float = 0.72f,
+    val middlePinchGrip: Boolean = true,
     val enableGyroscope: Boolean = true,
     val gyroDofMode: GyroDofMode = GyroDofMode.NECK_MODEL_6DOF,
     val gyroSensitivity: Float = 1.0f,
@@ -79,6 +100,8 @@ data class ApkInspectResult(
     val splitSummary: String? = null,
     val hasMissingNativeSplits: Boolean = false,
     val hasPairIpProtection: Boolean = false,
+    val hasQuestExclusiveRuntime: Boolean = false,
+    val hasIncompleteAbiMix: Boolean = false,
     val diagnostics: List<CompatibilityDiagnostic> = emptyList(),
 )
 

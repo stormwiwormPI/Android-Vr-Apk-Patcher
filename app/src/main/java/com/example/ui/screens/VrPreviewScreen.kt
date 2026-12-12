@@ -20,12 +20,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.CloseFullscreen
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -42,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -68,7 +71,10 @@ fun VrPreviewScreen(
 ) {
     var manualYawOffset by remember { mutableFloatStateOf(0f) }
     var manualPitchOffset by remember { mutableFloatStateOf(0f) }
-    var selectedGesture by remember { mutableStateOf(PreviewHandGesture.OPEN_PALM) }
+    var leftGesture by remember { mutableStateOf(PreviewHandGesture.OPEN_PALM) }
+    var rightGesture by remember { mutableStateOf(PreviewHandGesture.OPEN_PALM) }
+    var leftTriggerClicks by remember { mutableIntStateOf(0) }
+    var rightTriggerClicks by remember { mutableIntStateOf(0) }
 
     val effectiveYaw = telemetry.yawDeg + manualYawOffset
     val effectivePitch = (telemetry.pitchDeg + manualPitchOffset).coerceIn(-80f, 80f)
@@ -103,7 +109,8 @@ fun VrPreviewScreen(
                                 yawDeg = effectiveYaw,
                                 pitchDeg = effectivePitch,
                                 rollDeg = telemetry.rollDeg,
-                                handGesture = selectedGesture,
+                                leftHandGesture = leftGesture,
+                                rightHandGesture = rightGesture,
                                 showHudElements = true,
                                 onManualDrag = { dyaw, dpitch ->
                                     manualYawOffset = (manualYawOffset + dyaw).coerceIn(-120f, 120f)
@@ -201,31 +208,55 @@ fun VrPreviewScreen(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text("Hand Gesture Preview", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = "Test how OpenXR hand tracking poses map inside the stereo viewport.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            PreviewHandGesture.entries.forEach { gesture ->
-                                FilterChip(
-                                    selected = selectedGesture == gesture,
-                                    onClick = { selectedGesture = gesture },
-                                    label = { Text(gesture.label, style = MaterialTheme.typography.labelMedium) },
-                                    modifier = Modifier.weight(1f),
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    ),
-                                )
-                            }
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Dual Hand Controllers (Left & Right)", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Separate OpenXR left & right controllers. Thumb + index pinch triggers a click at ${(config.pinchTriggerThreshold * 100).toInt()}% threshold.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
+
+                        if (config.dualHandControllers) {
+                            HandControllerControlRow(
+                                sideCode = "L",
+                                title = "Left Hand Controller",
+                                openXrPath = "/user/hand/left",
+                                accentColor = Color(0xFF3B82F6),
+                                selectedGesture = leftGesture,
+                                triggerClicks = leftTriggerClicks,
+                                pinchToClickEnabled = config.pinchToClick,
+                                testTagPrefix = "left_hand",
+                                onSelectGesture = { g ->
+                                    leftGesture = g
+                                    if (g == PreviewHandGesture.PINCH && config.pinchToClick) {
+                                        leftTriggerClicks++
+                                    }
+                                },
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+
+                        HandControllerControlRow(
+                            sideCode = "R",
+                            title = "Right Hand Controller",
+                            openXrPath = "/user/hand/right",
+                            accentColor = Color(0xFF10B981),
+                            selectedGesture = rightGesture,
+                            triggerClicks = rightTriggerClicks,
+                            pinchToClickEnabled = config.pinchToClick,
+                            testTagPrefix = "right_hand",
+                            onSelectGesture = { g ->
+                                rightGesture = g
+                                if (g == PreviewHandGesture.PINCH && config.pinchToClick) {
+                                    rightTriggerClicks++
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -284,6 +315,104 @@ fun VrPreviewScreen(
 }
 
 @Composable
+private fun HandControllerControlRow(
+    sideCode: String,
+    title: String,
+    openXrPath: String,
+    accentColor: Color,
+    selectedGesture: PreviewHandGesture,
+    triggerClicks: Int,
+    pinchToClickEnabled: Boolean,
+    testTagPrefix: String,
+    onSelectGesture: (PreviewHandGesture) -> Unit,
+) {
+    val isTriggerActive = selectedGesture == PreviewHandGesture.PINCH && pinchToClickEnabled
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(
+                color = accentColor.copy(alpha = 0.16f),
+                shape = CircleShape,
+                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.65f)),
+                modifier = Modifier.size(30.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = sideCode,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = accentColor,
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = title, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = openXrPath,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Surface(
+                color = if (isTriggerActive) Color(0xFFF59E0B).copy(alpha = 0.18f)
+                else MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(999.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.TouchApp,
+                        contentDescription = null,
+                        tint = if (isTriggerActive) Color(0xFFD97706) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = if (isTriggerActive) "Trigger Click ($triggerClicks)" else "Clicks: $triggerClicks",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isTriggerActive) Color(0xFFB45309) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PreviewHandGesture.entries.forEach { gesture ->
+                val chipLabel = when (gesture) {
+                    PreviewHandGesture.OPEN_PALM -> "Open"
+                    PreviewHandGesture.PINCH -> if (pinchToClickEnabled) "Pinch • Trigger" else "Pinch"
+                    PreviewHandGesture.GRAB -> "Grab • Grip"
+                }
+                FilterChip(
+                    selected = selectedGesture == gesture,
+                    onClick = { onSelectGesture(gesture) },
+                    label = { Text(chipLabel, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("${testTagPrefix}_${gesture.name.lowercase()}"),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = if (gesture == PreviewHandGesture.PINCH && pinchToClickEnabled) {
+                            Color(0xFFF59E0B).copy(alpha = 0.22f)
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        selectedLabelColor = MaterialTheme.colorScheme.onSurface,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun ImmersiveVrOverlay(
     config: VrPatchConfig,
     telemetry: SensorTelemetry,
@@ -294,6 +423,8 @@ fun ImmersiveVrOverlay(
 
     var manualYaw by remember { mutableFloatStateOf(0f) }
     var manualPitch by remember { mutableFloatStateOf(0f) }
+    var leftGesture by remember { mutableStateOf(PreviewHandGesture.OPEN_PALM) }
+    var rightGesture by remember { mutableStateOf(PreviewHandGesture.OPEN_PALM) }
 
     Box(
         modifier = Modifier
@@ -305,7 +436,8 @@ fun ImmersiveVrOverlay(
             yawDeg = telemetry.yawDeg + manualYaw,
             pitchDeg = (telemetry.pitchDeg + manualPitch).coerceIn(-80f, 80f),
             rollDeg = telemetry.rollDeg,
-            handGesture = PreviewHandGesture.OPEN_PALM,
+            leftHandGesture = leftGesture,
+            rightHandGesture = rightGesture,
             showHudElements = true,
             onManualDrag = { dyaw, dpitch ->
                 manualYaw = (manualYaw + dyaw).coerceIn(-120f, 120f)
@@ -351,6 +483,60 @@ fun ImmersiveVrOverlay(
                         imageVector = Icons.Rounded.CloseFullscreen,
                         contentDescription = "Exit fullscreen VR preview",
                         tint = Color(0xFFE8EDF3),
+                    )
+                }
+            }
+        }
+
+        // Quick Left & Right hand pinch-trigger controls in fullscreen VR preview
+        if (config.enableHandTracking) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (config.dualHandControllers) {
+                    Surface(
+                        onClick = {
+                            leftGesture = if (leftGesture == PreviewHandGesture.PINCH) {
+                                PreviewHandGesture.OPEN_PALM
+                            } else {
+                                PreviewHandGesture.PINCH
+                            }
+                        },
+                        color = if (leftGesture == PreviewHandGesture.PINCH) Color(0xDDF59E0B) else Color(0xCC1C2128),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, Color(0xFF60A5FA)),
+                        modifier = Modifier.testTag("immersive_left_pinch_button"),
+                    ) {
+                        Text(
+                            text = if (leftGesture == PreviewHandGesture.PINCH) "L Trigger ON" else "L Pinch Trigger",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFFF8FAFC),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+                Surface(
+                    onClick = {
+                        rightGesture = if (rightGesture == PreviewHandGesture.PINCH) {
+                            PreviewHandGesture.OPEN_PALM
+                        } else {
+                            PreviewHandGesture.PINCH
+                        }
+                    },
+                    color = if (rightGesture == PreviewHandGesture.PINCH) Color(0xDDF59E0B) else Color(0xCC1C2128),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, Color(0xFF34D399)),
+                    modifier = Modifier.testTag("immersive_right_pinch_button"),
+                ) {
+                    Text(
+                        text = if (rightGesture == PreviewHandGesture.PINCH) "R Trigger ON" else "R Pinch Trigger",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFF8FAFC),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     )
                 }
             }

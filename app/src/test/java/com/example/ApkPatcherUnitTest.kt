@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.model.AbiCompatibilityMode
+import com.example.patcher.ApkPatcherEngine
 import com.example.patcher.ApkSigner
 import com.example.patcher.BinaryXmlPatcher
 import com.example.patcher.SplitApkMerger
@@ -99,6 +101,96 @@ class ApkPatcherUnitTest {
         assertEquals("Strict VR requirements should now be 0", 0, after.strictVrRequirementCount)
         assertFalse("vr_only should be softened to dual", after.hasVrOnlyModeMeta)
         assertFalse("LAUNCHER category should now exist", after.missingPhoneLauncherCategory)
+    }
+
+    @Test
+    fun binaryXmlPatcher_flipsExtractNativeLibsFalseToTrueForUnityAndArmv7() {
+        val manifestWithFalseExtract = buildExtractNativeLibsFalseManifest()
+        val result = BinaryXmlPatcher.patch(
+            manifestWithFalseExtract,
+            BinaryXmlPatcher.PatchRequest(
+                permissions = listOf("org.khronos.openxr.permission.OPENXR"),
+                optionalFeatures = emptyList(),
+                metaData = emptyList(),
+                booleanMetaData = listOf("openxr.patcher.dual_hand_controllers" to true),
+                forceExtractNativeLibs = true,
+            ),
+        )
+        assertTrue("extractNativeLibs should have been flipped from false to true", result.forcedExtractNativeLibs)
+
+        // Second pass should not need to flip again (already true)
+        val second = BinaryXmlPatcher.patch(
+            result.patchedBytes,
+            BinaryXmlPatcher.PatchRequest(
+                permissions = emptyList(),
+                optionalFeatures = emptyList(),
+                metaData = emptyList(),
+                forceExtractNativeLibs = true,
+            ),
+        )
+        assertFalse("Second pass should see extractNativeLibs already true", second.forcedExtractNativeLibs)
+    }
+
+    @Test
+    fun apkPatcherEngine_resolvesArmv7AndPrunesIncompleteMixedAbis() {
+        // Classic Unity crash case: full armeabi-v7a engine libs + stray arm64-v8a analytics .so
+        val mixedUnityLibs = mapOf(
+            "armeabi-v7a" to setOf("libunity.so", "libmain.so", "libil2cpp.so"),
+            "arm64-v8a" to setOf("libhelper_only.so"),
+        )
+        val autoSelection = ApkPatcherEngine.resolveAllowedAbis(mixedUnityLibs, AbiCompatibilityMode.AUTO_ALL_ARM)
+        assertEquals(setOf("armeabi-v7a"), autoSelection)
+
+        // When both arm64-v8a and armeabi-v7a are complete, AUTO_ALL_ARM keeps both
+        val completeDualArm = mapOf(
+            "armeabi-v7a" to setOf("libunity.so", "libmain.so", "libil2cpp.so"),
+            "arm64-v8a" to setOf("libunity.so", "libmain.so", "libil2cpp.so"),
+        )
+        assertEquals(
+            setOf("armeabi-v7a", "arm64-v8a"),
+            ApkPatcherEngine.resolveAllowedAbis(completeDualArm, AbiCompatibilityMode.AUTO_ALL_ARM),
+        )
+        assertEquals(
+            setOf("armeabi-v7a"),
+            ApkPatcherEngine.resolveAllowedAbis(completeDualArm, AbiCompatibilityMode.FORCE_ARMEABI_V7A),
+        )
+        assertEquals(
+            setOf("arm64-v8a"),
+            ApkPatcherEngine.resolveAllowedAbis(completeDualArm, AbiCompatibilityMode.PREFER_ARM64),
+        )
+    }
+
+    @Test
+    fun apkPatcherEngine_patchesUnityBootConfigAndDetectsQuestXrSubsystems() {
+        val originalBootConfig = """
+            gfx-enable-gfx-jobs=1
+            vr-enabled=1
+            xr-boot-settings=oculus-loader
+            hdr-display-enabled=0
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val (patchedBytes, changed) = ApkPatcherEngine.patchUnityBootConfig(originalBootConfig)
+        assertTrue("boot.config should be modified", changed)
+        val patchedText = String(patchedBytes, StandardCharsets.UTF_8)
+        assertTrue("vr-enabled should be set to 0", patchedText.contains("vr-enabled=0"))
+        assertFalse("xr-boot-settings should be removed", patchedText.contains("xr-boot-settings="))
+        assertTrue("unrelated Unity settings should stay intact", patchedText.contains("gfx-enable-gfx-jobs=1"))
+
+        assertTrue(
+            ApkPatcherEngine.isQuestXrSubsystemManifest(
+                "assets/bin/Data/UnitySubsystems/OculusXRPlugin/UnitySubsystemsManifest.json"
+            )
+        )
+        assertTrue(
+            ApkPatcherEngine.isQuestXrSubsystemManifest(
+                "assets/bin/Data/UnitySubsystems/UnityOpenXR/UnitySubsystemsManifest.json"
+            )
+        )
+        assertFalse(
+            ApkPatcherEngine.isQuestXrSubsystemManifest(
+                "assets/bin/Data/UnitySubsystems/CustomAudioSubsystem/UnitySubsystemsManifest.json"
+            )
+        )
     }
 
     @Test
@@ -344,6 +436,30 @@ class ApkPatcherUnitTest {
                 endElem(4),
                 endElem(3),
                 endNs(1, 2),
+            ),
+        )
+    }
+
+    private fun buildExtractNativeLibsFalseManifest(): ByteArray {
+        val strings = listOf(
+            "name",                                     // 0 -> 0x01010003
+            "extractNativeLibs",                        // 1 -> 0x010104ea
+            "android",                                  // 2
+            "http://schemas.android.com/apk/res/android", // 3
+            "manifest",                                 // 4
+            "application",                              // 5
+        )
+        val resIds = listOf(0x01010003, 0x010104ea)
+        return assembleAxml(
+            strings = strings,
+            resIds = resIds,
+            chunks = listOf(
+                startNs(2, 3),
+                startElem(4, emptyList()),
+                startElem(5, listOf(attrBool(3, 1, false))), // <application android:extractNativeLibs="false">
+                endElem(5),
+                endElem(4),
+                endNs(2, 3),
             ),
         )
     }

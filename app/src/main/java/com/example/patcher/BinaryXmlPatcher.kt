@@ -60,6 +60,7 @@ object BinaryXmlPatcher {
         val relaxVrRequirements: Boolean = false,
         val ensureLauncherCategory: Boolean = false,
         val softenVrOnlyMode: Boolean = false,
+        val forceExtractNativeLibs: Boolean = false,
     )
 
     data class PatchOutput(
@@ -71,6 +72,7 @@ object BinaryXmlPatcher {
         val relaxedVrRequirementCount: Int = 0,
         val addedLauncherCategory: Boolean = false,
         val softenedVrOnlyMode: Boolean = false,
+        val forcedExtractNativeLibs: Boolean = false,
     )
 
     data class InspectInfo(
@@ -111,6 +113,7 @@ object BinaryXmlPatcher {
         val needsVrRelax = request.relaxVrRequirements && existing.strictVrRequirementCount > 0
         val needsLauncherCat = request.ensureLauncherCategory && existing.missingPhoneLauncherCategory
         val needsVrOnlySoften = request.softenVrOnlyMode && existing.hasVrOnlyModeMeta
+        val needsExtractNativeLibs = request.forceExtractNativeLibs && existing.extractNativeLibs == false
 
         if (permissionsToAdd.isEmpty() &&
             featuresToAdd.isEmpty() &&
@@ -119,7 +122,8 @@ object BinaryXmlPatcher {
             !needsSplitStrip &&
             !needsVrRelax &&
             !needsLauncherCat &&
-            !needsVrOnlySoften
+            !needsVrOnlySoften &&
+            !needsExtractNativeLibs
         ) {
             return PatchOutput(
                 patchedBytes = axmlBytes,
@@ -338,6 +342,7 @@ object BinaryXmlPatcher {
         var relaxedCount = 0
         var actuallyAddedLauncher = false
         var actuallySoftenedVrOnly = false
+        var actuallyForcedExtractNativeLibs = false
 
         parsed.xmlChunks.forEachIndexed { idx, chunk ->
             if (idx == applicationStartIdx && manifestInsertChunks.isNotEmpty()) {
@@ -431,6 +436,19 @@ object BinaryXmlPatcher {
                 }
             }
 
+            // 4. Flip android:extractNativeLibs="false" -> "true" on <application> for Unity/armeabi-v7a stability
+            if (needsExtractNativeLibs &&
+                chunk.type == RES_XML_START_ELEMENT_TYPE &&
+                chunk.tagName == "application" &&
+                chunk.extractNativeLibsFalseAttrOffset >= 0
+            ) {
+                val patchedChunk = rawChunkBytes.copyOf()
+                if (writeInt32Le(patchedChunk, chunk.extractNativeLibsFalseAttrOffset + 16, -1)) {
+                    rawChunkBytes = patchedChunk
+                    actuallyForcedExtractNativeLibs = true
+                }
+            }
+
             finalXmlChunks.add(rawChunkBytes)
         }
 
@@ -476,6 +494,7 @@ object BinaryXmlPatcher {
             relaxedVrRequirementCount = relaxedCount,
             addedLauncherCategory = actuallyAddedLauncher,
             softenedVrOnlyMode = actuallySoftenedVrOnly,
+            forcedExtractNativeLibs = actuallyForcedExtractNativeLibs,
         )
     }
 
@@ -508,6 +527,7 @@ object BinaryXmlPatcher {
         val tagName: String?,
         val attrs: Map<String, String>,
         val extractNativeLibs: Boolean? = null,
+        val extractNativeLibsFalseAttrOffset: Int = -1,
         val isSplitRequired: Boolean = false,
         val isSplitRequiredAttrOffset: Int = -1,
         val requiredTrueAttrOffset: Int = -1,
@@ -734,6 +754,7 @@ object BinaryXmlPatcher {
                     var tagName: String? = null
                     val attrs = mutableMapOf<String, String>()
                     var extractNativeLibs: Boolean? = null
+                    var extractNativeLibsFalseAttrOffset = -1
                     var isSplitRequired = false
                     var isSplitRequiredAttrOffset = -1
                     var requiredTrueAttrOffset = -1
@@ -795,6 +816,9 @@ object BinaryXmlPatcher {
                                 ATTR_RES_EXTRACT_NATIVE_LIBS -> {
                                     if (tvType == TYPE_INT_BOOLEAN) {
                                         extractNativeLibs = tvData != 0
+                                        if (tvData == 0) {
+                                            extractNativeLibsFalseAttrOffset = aPos - offset
+                                        }
                                     }
                                 }
                                 ATTR_RES_IS_SPLIT_REQUIRED -> {
@@ -818,6 +842,7 @@ object BinaryXmlPatcher {
                             tagName = tagName,
                             attrs = attrs,
                             extractNativeLibs = extractNativeLibs,
+                            extractNativeLibsFalseAttrOffset = extractNativeLibsFalseAttrOffset,
                             isSplitRequired = isSplitRequired,
                             isSplitRequiredAttrOffset = isSplitRequiredAttrOffset,
                             requiredTrueAttrOffset = requiredTrueAttrOffset,
