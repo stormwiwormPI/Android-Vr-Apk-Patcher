@@ -11,8 +11,32 @@ enum class GyroDofMode(val label: String, val code: String) {
     NECK_MODEL_6DOF("6DoF Neck Model Fusion", "6dof_neck"),
 }
 
+enum class VrCompatibilityMode(val label: String, val description: String) {
+    SAFE_UNIVERSAL(
+        label = "Game-Safe Universal",
+        description = "Safe for Unity, Unreal, Godot & phone games. Avoids GearVR/Oculus flags that crash games without native VR plugins.",
+    ),
+    HEADSET_NATIVE(
+        label = "Quest / Native HMD",
+        description = "Adds Oculus/Quest headset metadata & focus-aware flags for standalone OpenXR headsets.",
+    ),
+}
+
+enum class WarningSeverity {
+    INFO,
+    WARNING,
+    CRITICAL,
+}
+
+data class CompatibilityDiagnostic(
+    val title: String,
+    val detail: String,
+    val severity: WarningSeverity,
+)
+
 data class VrPatchConfig(
     val enableOpenXr: Boolean = true,
+    val compatibilityMode: VrCompatibilityMode = VrCompatibilityMode.SAFE_UNIVERSAL,
     val enableHandTracking: Boolean = true,
     val handTrackingMode: HandTrackingMode = HandTrackingMode.HIGH,
     val pinchToClick: Boolean = true,
@@ -26,7 +50,7 @@ data class VrPatchConfig(
     val ipdMm: Float = 63.0f,
     val fovDegrees: Float = 96f,
     val chromaticAberrationFix: Boolean = true,
-    val forceVrOnlyMode: Boolean = true,
+    val forceVrOnlyMode: Boolean = false,
     val tapScreenToTrigger: Boolean = true,
 )
 
@@ -48,6 +72,14 @@ data class ApkInspectResult(
     val dexCount: Int,
     val entryCount: Int,
     val hasV2SignatureBlock: Boolean,
+    val isUnityGame: Boolean = false,
+    val extractNativeLibs: Boolean? = null,
+    val isSplitBundle: Boolean = false,
+    val splitApkPaths: List<String> = emptyList(),
+    val splitSummary: String? = null,
+    val hasMissingNativeSplits: Boolean = false,
+    val hasPairIpProtection: Boolean = false,
+    val diagnostics: List<CompatibilityDiagnostic> = emptyList(),
 )
 
 data class ManifestPatchDiff(

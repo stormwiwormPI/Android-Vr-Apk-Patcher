@@ -82,6 +82,7 @@ object ApkSigner {
             val zipEntry: ZipEntry,
             override val stored: Boolean,
             override val alignment: Int = if (name.endsWith(".so")) 16384 else 4,
+            val zipFile: ZipFile? = null,
         ) : ApkEntrySource()
     }
 
@@ -145,7 +146,7 @@ object ApkSigner {
     }
 
     /**
-     * Streams all entries directly from [sourceZip] (plus modified in-memory entries),
+     * Streams all entries directly from [sourceZip] (and optional per-entry split ZipFiles),
      * writes a strictly aligned v1-signed ZIP, and appends an APK Signature Scheme v2 block.
      */
     fun buildAlignedAndSignedApkStreaming(
@@ -199,6 +200,28 @@ object ApkSigner {
         val uncompressedSize: Long,
         val localHeaderOffset: Long,
     )
+
+    private fun wrapJarHeaderLine(key: String, value: String): String {
+        val full = "$key: $value"
+        val utf8 = full.toByteArray(StandardCharsets.UTF_8)
+        if (utf8.size <= 70) return "$full\r\n"
+
+        // RFC / JAR Manifest spec: max 72 bytes per line including CRLF; continuations start with single space
+        val sb = StringBuilder(full.length + 16)
+        var lineByteCount = 0
+        for (ch in full) {
+            val chBytes = ch.toString().toByteArray(StandardCharsets.UTF_8).size
+            val limit = if (sb.isEmpty()) 70 else 70
+            if (lineByteCount + chBytes > limit && lineByteCount > 0) {
+                sb.append("\r\n ")
+                lineByteCount = 1
+            }
+            sb.append(ch)
+            lineByteCount += chBytes
+        }
+        sb.append("\r\n")
+        return sb.toString()
+    }
 
     private fun writeAlignedV1SignedZipStreaming(
         sourceZip: ZipFile?,
@@ -260,14 +283,15 @@ object ApkSigner {
 
             fun recordDigest(entryName: String, digestBytes: ByteArray) {
                 val digestB64 = encodeBase64(digestBytes)
-                val manifestSection = "Name: $entryName\r\nSHA-256-Digest: $digestB64\r\n\r\n"
+                val nameLine = wrapJarHeaderLine("Name", entryName)
+                val manifestSection = "${nameLine}SHA-256-Digest: $digestB64\r\n\r\n"
                 manifestSb.append(manifestSection)
 
                 sha256.reset()
                 val sectionDigestB64 = encodeBase64(
                     sha256.digest(manifestSection.toByteArray(StandardCharsets.UTF_8))
                 )
-                sfSections.append("Name: $entryName\r\nSHA-256-Digest: $sectionDigestB64\r\n\r\n")
+                sfSections.append("${nameLine}SHA-256-Digest: $sectionDigestB64\r\n\r\n")
             }
 
             fun writeMemoryEntry(
@@ -327,8 +351,8 @@ object ApkSigner {
                 val knownSize = ze.size
                 val knownCrc = ze.crc
 
-                if (knownSize >= 0L && knownCrc >= 0L) {
-                    // Single-pass zero-temp streaming directly into output APK!
+                // Fast single-pass streaming only when source entry was already STORED with valid size & CRC
+                if (ze.method == ZipEntry.STORED && knownSize >= 0L && knownCrc >= 0L) {
                     val localExtra = computeAlignPadding(out.bytesWritten, nameBytes.size, entry.alignment)
                     val lfhOffset = writeLocalHeader(
                         nameBytes = nameBytes,
@@ -350,6 +374,9 @@ object ApkSigner {
                             bytesCopied += read
                         }
                     }
+                    require(bytesCopied == knownSize) {
+                        "Entry '${entry.name}' size mismatch ($bytesCopied vs $knownSize)"
+                    }
 
                     centralRecords.add(
                         WrittenCentralRecord(
@@ -363,7 +390,7 @@ object ApkSigner {
                     )
                     recordDigest(entry.name, sha256.digest())
                 } else {
-                    // Fallback when source ZIP lacks size/CRC metadata: measure via scratchFile
+                    // Safe measurement pass via scratchFile (handles DEFLATED -> STORED conversions like .so or resources.arsc)
                     sha256.reset()
                     val crc = CRC32()
                     var totalBytes = 0L
@@ -396,6 +423,7 @@ object ApkSigner {
                             out.write(ioBuf, 0, read)
                         }
                     }
+                    scratchFile.delete()
                     centralRecords.add(
                         WrittenCentralRecord(
                             nameBytes = nameBytes,
@@ -418,7 +446,9 @@ object ApkSigner {
                 var uncompressedSize = 0L
                 var compressedSize = 0L
 
-                val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+                // Use fast deflate for large (>4 MiB) game blobs so 200MB+ Unity/Unreal APKs stay snappy
+                val level = if (ze.size > 4L * 1024L * 1024L) Deflater.BEST_SPEED else Deflater.DEFAULT_COMPRESSION
+                val deflater = Deflater(level, true)
                 var memOut: ByteArrayOutputStream? = ByteArrayOutputStream(8192)
                 var fileOut: OutputStream? = null
 
@@ -430,7 +460,6 @@ object ApkSigner {
                             m.write(buf, 0, len)
                             return
                         }
-                        // Spill seamlessly to scratchFile so RAM never exceeds 2 MiB
                         val fOut = FileOutputStream(scratchFile).buffered(IO_BUFFER_SIZE)
                         m.writeTo(fOut)
                         memOut = null
@@ -489,6 +518,7 @@ object ApkSigner {
                             out.write(ioBuf, 0, read)
                         }
                     }
+                    scratchFile.delete()
                 }
 
                 centralRecords.add(
@@ -517,7 +547,9 @@ object ApkSigner {
                         )
                     }
                     is ApkEntrySource.FromZip -> {
-                        val zip = requireNotNull(sourceZip) { "sourceZip required for FromZip entry" }
+                        val zip = requireNotNull(entry.zipFile ?: sourceZip) {
+                            "sourceZip required for FromZip entry '${entry.name}'"
+                        }
                         if (entry.stored) {
                             streamStoredZipEntry(zip, entry)
                         } else {

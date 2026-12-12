@@ -8,10 +8,14 @@ import java.nio.charset.StandardCharsets
 /**
  * Pure-Kotlin Android Binary XML (AXML) parser and surgical patcher.
  *
- * Modifies compiled AndroidManifest.xml files directly by appending new strings to the
- * StringPool (without re-indexing existing strings), expanding the Resource ID map only
- * when needed, and inserting properly sorted <uses-permission>, <uses-feature>, and
- * <meta-data> elements into the binary XML chunk stream.
+ * Supports Unity, Unreal Engine (UE4/UE5), Godot, Meta Quest / OpenXR VR games, and standard
+ * Android apps by:
+ * - Appending strings without re-indexing existing StringPool entries
+ * - Encoding real Android boolean values (TYPE_INT_BOOLEAN) for <meta-data> & <uses-feature>
+ * - Resolving attributes via Android resource IDs even on obfuscated/stripped manifests
+ * - Relaxing strict VR/Oculus <uses-feature> and <uses-library> android:required="true" -> "false"
+ * - Ensuring Meta Quest VR-only MAIN activities include android.intent.category.LAUNCHER when needed
+ * - Stripping split-APK requirement flags when merging .apks / .xapk game bundles
  */
 object BinaryXmlPatcher {
 
@@ -29,16 +33,33 @@ object BinaryXmlPatcher {
     private const val ATTR_RES_NAME = 0x01010003
     private const val ATTR_RES_VALUE = 0x01010024
     private const val ATTR_RES_REQUIRED = 0x0101028e
+    private const val ATTR_RES_EXTRACT_NATIVE_LIBS = 0x010104ea
+    private const val ATTR_RES_IS_SPLIT_REQUIRED = 0x01010591
 
     private const val TYPE_STRING = 0x03
     private const val TYPE_INT_BOOLEAN = 0x12
 
     private const val ANDROID_NS_URI = "http://schemas.android.com/apk/res/android"
+    private const val ACTION_MAIN = "android.intent.action.MAIN"
+    private const val CATEGORY_LAUNCHER = "android.intent.category.LAUNCHER"
+    private const val CATEGORY_OCULUS_VR = "com.oculus.intent.category.VR"
+    private const val CATEGORY_INFO = "android.intent.category.INFO"
+
+    private val SPLIT_META_NAMES_TO_STRIP = setOf(
+        "com.android.vending.splits.required",
+        "com.android.vending.splits",
+        "com.android.vending.derived.apk.id",
+    )
 
     data class PatchRequest(
         val permissions: List<String>,
         val optionalFeatures: List<String>,
         val metaData: List<Pair<String, String>>,
+        val booleanMetaData: List<Pair<String, Boolean>> = emptyList(),
+        val stripSplitFlags: Boolean = false,
+        val relaxVrRequirements: Boolean = false,
+        val ensureLauncherCategory: Boolean = false,
+        val softenVrOnlyMode: Boolean = false,
     )
 
     data class PatchOutput(
@@ -46,12 +67,25 @@ object BinaryXmlPatcher {
         val addedPermissions: List<String>,
         val addedFeatures: List<String>,
         val addedMetaData: List<Pair<String, String>>,
+        val strippedSplitFlags: Boolean = false,
+        val relaxedVrRequirementCount: Int = 0,
+        val addedLauncherCategory: Boolean = false,
+        val softenedVrOnlyMode: Boolean = false,
     )
 
     data class InspectInfo(
         val permissions: Set<String>,
         val features: Set<String>,
         val metaDataNames: Set<String>,
+        val extractNativeLibs: Boolean? = null,
+        val isSplitRequired: Boolean = false,
+        val hasSplitsMeta: Boolean = false,
+        val hasUnityActivity: Boolean = false,
+        val hasUnrealActivity: Boolean = false,
+        val hasMetaQuestManifest: Boolean = false,
+        val strictVrRequirementCount: Int = 0,
+        val hasVrOnlyModeMeta: Boolean = false,
+        val missingPhoneLauncherCategory: Boolean = false,
     )
 
     fun inspect(axmlBytes: ByteArray): InspectInfo {
@@ -65,9 +99,28 @@ object BinaryXmlPatcher {
 
         val permissionsToAdd = request.permissions.distinct().filterNot { it in existing.permissions }
         val featuresToAdd = request.optionalFeatures.distinct().filterNot { it in existing.features }
-        val metaDataToAdd = request.metaData.distinctBy { it.first }.filterNot { it.first in existing.metaDataNames }
+        val stringMetaToAdd = request.metaData
+            .distinctBy { it.first }
+            .filterNot { it.first in existing.metaDataNames }
+        val stringMetaKeys = stringMetaToAdd.mapTo(HashSet()) { it.first }
+        val boolMetaToAdd = request.booleanMetaData
+            .distinctBy { it.first }
+            .filterNot { it.first in existing.metaDataNames || it.first in stringMetaKeys }
 
-        if (permissionsToAdd.isEmpty() && featuresToAdd.isEmpty() && metaDataToAdd.isEmpty()) {
+        val needsSplitStrip = request.stripSplitFlags && (existing.isSplitRequired || existing.hasSplitsMeta)
+        val needsVrRelax = request.relaxVrRequirements && existing.strictVrRequirementCount > 0
+        val needsLauncherCat = request.ensureLauncherCategory && existing.missingPhoneLauncherCategory
+        val needsVrOnlySoften = request.softenVrOnlyMode && existing.hasVrOnlyModeMeta
+
+        if (permissionsToAdd.isEmpty() &&
+            featuresToAdd.isEmpty() &&
+            stringMetaToAdd.isEmpty() &&
+            boolMetaToAdd.isEmpty() &&
+            !needsSplitStrip &&
+            !needsVrRelax &&
+            !needsLauncherCat &&
+            !needsVrOnlySoften
+        ) {
             return PatchOutput(
                 patchedBytes = axmlBytes,
                 addedPermissions = emptyList(),
@@ -91,8 +144,6 @@ object BinaryXmlPatcher {
             if (existingResIdx >= 0 && existingResIdx < strings.size) {
                 return existingResIdx
             }
-            // Append attribute name string at the end and expand resIds so resIds[newIdx] = resId
-            // without shifting any existing string pool indices.
             val newIdx = strings.size
             strings.add(attrName)
             while (resIds.size < newIdx) {
@@ -102,22 +153,24 @@ object BinaryXmlPatcher {
             return newIdx
         }
 
-        val androidNsIdx = parsed.androidNsUriIndex.takeIf { it >= 0 } ?: ensureString(ANDROID_NS_URI)
-        val nameAttrIdx = ensureAttrResource("name", ATTR_RES_NAME)
-        val valueAttrIdx = if (metaDataToAdd.isNotEmpty()) {
-            ensureAttrResource("value", ATTR_RES_VALUE)
-        } else {
-            -1
-        }
-        val requiredAttrIdx = if (featuresToAdd.isNotEmpty()) {
-            ensureAttrResource("required", ATTR_RES_REQUIRED)
-        } else {
-            -1
-        }
+        val androidNsIdx = parsed.androidNsUriIndex.takeIf { it >= 0 }
+            ?: strings.indexOf(ANDROID_NS_URI).takeIf { it >= 0 }
+            ?: ensureString(ANDROID_NS_URI)
+        val hasAnyNewMeta = stringMetaToAdd.isNotEmpty() || boolMetaToAdd.isNotEmpty()
+        val needsNameAttr = permissionsToAdd.isNotEmpty() ||
+            featuresToAdd.isNotEmpty() ||
+            hasAnyNewMeta ||
+            needsLauncherCat
+        val nameAttrIdx = if (needsNameAttr) ensureAttrResource("name", ATTR_RES_NAME) else -1
+        val valueAttrIdx = if (hasAnyNewMeta) ensureAttrResource("value", ATTR_RES_VALUE) else -1
+        val requiredAttrIdx = if (featuresToAdd.isNotEmpty()) ensureAttrResource("required", ATTR_RES_REQUIRED) else -1
 
         val usesPermissionTagIdx = if (permissionsToAdd.isNotEmpty()) ensureString("uses-permission") else -1
         val usesFeatureTagIdx = if (featuresToAdd.isNotEmpty()) ensureString("uses-feature") else -1
-        val metaDataTagIdx = if (metaDataToAdd.isNotEmpty()) ensureString("meta-data") else -1
+        val metaDataTagIdx = if (hasAnyNewMeta) ensureString("meta-data") else -1
+        val categoryTagIdx = if (needsLauncherCat) ensureString("category") else -1
+        val launcherCategoryStrIdx = if (needsLauncherCat) ensureString(CATEGORY_LAUNCHER) else -1
+        val dualStrIdx = if (needsVrOnlySoften) ensureString("dual") else -1
 
         val manifestInsertChunks = mutableListOf<ByteArray>()
         for (perm in permissionsToAdd) {
@@ -167,10 +220,9 @@ object BinaryXmlPatcher {
         }
 
         val applicationInsertChunks = mutableListOf<ByteArray>()
-        for ((key, value) in metaDataToAdd) {
+        for ((key, value) in stringMetaToAdd) {
             val keyStrIdx = ensureString(key)
             val valStrIdx = ensureString(value)
-            // Attributes sorted by Android resource ID ascending: name (0x01010003) < value (0x01010024)
             applicationInsertChunks.add(
                 buildStartElement(
                     tagNameIdx = metaDataTagIdx,
@@ -195,17 +247,83 @@ object BinaryXmlPatcher {
             applicationInsertChunks.add(buildEndElement(metaDataTagIdx))
         }
 
-        // Locate <application> start and </application> end chunk indices
+        for ((key, boolVal) in boolMetaToAdd) {
+            val keyStrIdx = ensureString(key)
+            applicationInsertChunks.add(
+                buildStartElement(
+                    tagNameIdx = metaDataTagIdx,
+                    attributes = listOf(
+                        EncodedAttr(
+                            nsIdx = androidNsIdx,
+                            nameIdx = nameAttrIdx,
+                            rawValueIdx = keyStrIdx,
+                            dataType = TYPE_STRING,
+                            data = keyStrIdx,
+                        ),
+                        EncodedAttr(
+                            nsIdx = androidNsIdx,
+                            nameIdx = valueAttrIdx,
+                            rawValueIdx = -1,
+                            dataType = TYPE_INT_BOOLEAN,
+                            data = if (boolVal) -1 else 0,
+                        ),
+                    ),
+                )
+            )
+            applicationInsertChunks.add(buildEndElement(metaDataTagIdx))
+        }
+
+        // Depth-tracked search for <application> and VR-only <intent-filter> needing LAUNCHER category
         var applicationStartIdx = -1
         var applicationEndIdx = -1
-        var manifestEndIdx = -1
+        var launcherInsertEndFilterIdx = -1
+        var depth = 0
+        var applicationDepth = -1
+        var inIntentFilter = false
+        var filterHasMain = false
+        var filterHasLauncher = false
+        var filterHasVrOrInfo = false
+
         parsed.xmlChunks.forEachIndexed { idx, chunk ->
-            if (chunk.type == RES_XML_START_ELEMENT_TYPE && chunk.tagName == "application" && applicationStartIdx < 0) {
-                applicationStartIdx = idx
-            } else if (chunk.type == RES_XML_END_ELEMENT_TYPE && chunk.tagName == "application") {
-                applicationEndIdx = idx
-            } else if (chunk.type == RES_XML_END_ELEMENT_TYPE && chunk.tagName == "manifest") {
-                manifestEndIdx = idx
+            when (chunk.type) {
+                RES_XML_START_ELEMENT_TYPE -> {
+                    depth++
+                    if (chunk.tagName == "application" && applicationStartIdx < 0) {
+                        applicationStartIdx = idx
+                        applicationDepth = depth
+                    } else if (chunk.tagName == "intent-filter") {
+                        inIntentFilter = true
+                        filterHasMain = false
+                        filterHasLauncher = false
+                        filterHasVrOrInfo = false
+                    } else if (inIntentFilter) {
+                        val attrName = chunk.attrs["name"]
+                        if (chunk.tagName == "action" && attrName == ACTION_MAIN) {
+                            filterHasMain = true
+                        } else if (chunk.tagName == "category") {
+                            if (attrName == CATEGORY_LAUNCHER) filterHasLauncher = true
+                            if (attrName == CATEGORY_OCULUS_VR || attrName == CATEGORY_INFO) {
+                                filterHasVrOrInfo = true
+                            }
+                        }
+                    }
+                }
+                RES_XML_END_ELEMENT_TYPE -> {
+                    if (chunk.tagName == "application" && depth == applicationDepth && applicationEndIdx < 0) {
+                        applicationEndIdx = idx
+                    } else if (chunk.tagName == "intent-filter" && inIntentFilter) {
+                        if (needsLauncherCat &&
+                            launcherInsertEndFilterIdx < 0 &&
+                            filterHasMain &&
+                            filterHasVrOrInfo &&
+                            !filterHasLauncher
+                        ) {
+                            launcherInsertEndFilterIdx = idx
+                        }
+                        inIntentFilter = false
+                    }
+                    depth = (depth - 1).coerceAtLeast(0)
+                }
             }
         }
 
@@ -213,8 +331,14 @@ object BinaryXmlPatcher {
             "Could not locate <application> element inside binary AndroidManifest.xml"
         }
 
-        // Reassemble XML chunks with insertions
+        // Reassemble XML chunks with insertions, VR requirement relaxation, and split-APK flag stripping
         val finalXmlChunks = mutableListOf<ByteArray>()
+        var skipUntilMetaDataEnd = false
+        var actuallyStrippedSplit = false
+        var relaxedCount = 0
+        var actuallyAddedLauncher = false
+        var actuallySoftenedVrOnly = false
+
         parsed.xmlChunks.forEachIndexed { idx, chunk ->
             if (idx == applicationStartIdx && manifestInsertChunks.isNotEmpty()) {
                 finalXmlChunks.addAll(manifestInsertChunks)
@@ -222,10 +346,92 @@ object BinaryXmlPatcher {
             if (idx == applicationEndIdx && applicationInsertChunks.isNotEmpty()) {
                 finalXmlChunks.addAll(applicationInsertChunks)
             }
-            finalXmlChunks.add(chunk.rawBytes)
-        }
-        if (manifestEndIdx < 0 && applicationStartIdx < 0) {
-            error("Invalid AndroidManifest.xml structure")
+            if (idx == launcherInsertEndFilterIdx && categoryTagIdx >= 0 && launcherCategoryStrIdx >= 0) {
+                finalXmlChunks.add(
+                    buildStartElement(
+                        tagNameIdx = categoryTagIdx,
+                        attributes = listOf(
+                            EncodedAttr(
+                                nsIdx = androidNsIdx,
+                                nameIdx = nameAttrIdx,
+                                rawValueIdx = launcherCategoryStrIdx,
+                                dataType = TYPE_STRING,
+                                data = launcherCategoryStrIdx,
+                            )
+                        ),
+                    )
+                )
+                finalXmlChunks.add(buildEndElement(categoryTagIdx))
+                actuallyAddedLauncher = true
+            }
+
+            if (skipUntilMetaDataEnd) {
+                if (chunk.type == RES_XML_END_ELEMENT_TYPE && chunk.tagName == "meta-data") {
+                    skipUntilMetaDataEnd = false
+                }
+                return@forEachIndexed
+            }
+
+            if (request.stripSplitFlags &&
+                chunk.type == RES_XML_START_ELEMENT_TYPE &&
+                chunk.tagName == "meta-data" &&
+                chunk.attrs["name"] in SPLIT_META_NAMES_TO_STRIP
+            ) {
+                skipUntilMetaDataEnd = true
+                actuallyStrippedSplit = true
+                return@forEachIndexed
+            }
+
+            var rawChunkBytes = chunk.rawBytes
+
+            // 1. Strip android:isSplitRequired="true" -> "false" on merged split APKs
+            if (request.stripSplitFlags &&
+                chunk.type == RES_XML_START_ELEMENT_TYPE &&
+                (chunk.tagName == "manifest" || chunk.tagName == "application") &&
+                chunk.isSplitRequiredAttrOffset >= 0
+            ) {
+                val patchedChunk = rawChunkBytes.copyOf()
+                if (writeInt32Le(patchedChunk, chunk.isSplitRequiredAttrOffset + 16, 0)) {
+                    rawChunkBytes = patchedChunk
+                    actuallyStrippedSplit = true
+                }
+            }
+
+            // 2. Relax strict android:required="true" -> "false" on VR/Quest features & libraries
+            if (request.relaxVrRequirements &&
+                chunk.type == RES_XML_START_ELEMENT_TYPE &&
+                (chunk.tagName == "uses-feature" || chunk.tagName == "uses-library") &&
+                chunk.requiredTrueAttrOffset >= 0 &&
+                isStrictVrRequirementName(chunk.attrs["name"].orEmpty())
+            ) {
+                val patchedChunk = rawChunkBytes.copyOf()
+                if (writeInt32Le(patchedChunk, chunk.requiredTrueAttrOffset + 16, 0)) {
+                    rawChunkBytes = patchedChunk
+                    relaxedCount++
+                }
+            }
+
+            // 3. Soften com.samsung.android.vr.application.mode="vr_only" -> "dual" for phone/universal compatibility
+            if (needsVrOnlySoften &&
+                dualStrIdx >= 0 &&
+                chunk.type == RES_XML_START_ELEMENT_TYPE &&
+                chunk.tagName == "meta-data" &&
+                chunk.attrs["name"] == "com.samsung.android.vr.application.mode" &&
+                chunk.attrs["value"].equals("vr_only", ignoreCase = true) &&
+                chunk.valueStringAttrOffset >= 0
+            ) {
+                val patchedChunk = rawChunkBytes.copyOf()
+                val off = chunk.valueStringAttrOffset
+                // Update both rawValueIdx (off + 8) and Res_value.data (off + 16) to dualStrIdx
+                if (writeInt32Le(patchedChunk, off + 8, dualStrIdx) &&
+                    writeInt32Le(patchedChunk, off + 16, dualStrIdx)
+                ) {
+                    rawChunkBytes = patchedChunk
+                    actuallySoftenedVrOnly = true
+                }
+            }
+
+            finalXmlChunks.add(rawChunkBytes)
         }
 
         val rebuiltStringPool = encodeStringPool(
@@ -260,12 +466,40 @@ object BinaryXmlPatcher {
             "Round-trip verification failed for patched permissions"
         }
 
+        val combinedAddedMeta = stringMetaToAdd + boolMetaToAdd.map { (k, v) -> k to v.toString() }
         return PatchOutput(
             patchedBytes = patchedBytes,
             addedPermissions = permissionsToAdd,
             addedFeatures = featuresToAdd,
-            addedMetaData = metaDataToAdd,
+            addedMetaData = combinedAddedMeta,
+            strippedSplitFlags = actuallyStrippedSplit,
+            relaxedVrRequirementCount = relaxedCount,
+            addedLauncherCategory = actuallyAddedLauncher,
+            softenedVrOnlyMode = actuallySoftenedVrOnly,
         )
+    }
+
+    private fun isStrictVrRequirementName(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.startsWith("android.hardware.vr.") ||
+            lower.startsWith("oculus.") ||
+            lower.startsWith("com.oculus.") ||
+            lower.startsWith("com.meta.") ||
+            lower.startsWith("org.khronos.openxr") ||
+            lower.startsWith("com.picovr.") ||
+            lower.startsWith("com.htc.vr.") ||
+            lower.contains("handtracking") ||
+            lower.contains("headtracking") ||
+            lower.contains("passthrough")
+    }
+
+    private fun writeInt32Le(target: ByteArray, offset: Int, value: Int): Boolean {
+        if (offset < 0 || offset + 4 > target.size) return false
+        target[offset] = (value and 0xFF).toByte()
+        target[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        target[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+        target[offset + 3] = ((value ushr 24) and 0xFF).toByte()
+        return true
     }
 
     private data class RawXmlChunk(
@@ -273,6 +507,11 @@ object BinaryXmlPatcher {
         val rawBytes: ByteArray,
         val tagName: String?,
         val attrs: Map<String, String>,
+        val extractNativeLibs: Boolean? = null,
+        val isSplitRequired: Boolean = false,
+        val isSplitRequiredAttrOffset: Int = -1,
+        val requiredTrueAttrOffset: Int = -1,
+        val valueStringAttrOffset: Int = -1,
     )
 
     private data class ParsedAxml(
@@ -299,17 +538,126 @@ object BinaryXmlPatcher {
         val permissions = mutableSetOf<String>()
         val features = mutableSetOf<String>()
         val metaDataNames = mutableSetOf<String>()
+        var extractNativeLibs: Boolean? = null
+        var isSplitRequired = false
+        var hasSplitsMeta = false
+        var hasUnityActivity = false
+        var hasUnrealActivity = false
+        var hasMetaQuestManifest = false
+        var strictVrRequirementCount = 0
+        var hasVrOnlyModeMeta = false
+
+        var hasAnyLauncherCategory = false
+        var hasMainWithVrOrInfoOnly = false
+        var inFilter = false
+        var fMain = false
+        var fLauncher = false
+        var fVrOrInfo = false
+
         for (chunk in parsed.xmlChunks) {
             if (chunk.type == RES_XML_START_ELEMENT_TYPE) {
-                val nameVal = chunk.attrs["name"] ?: continue
-                when (chunk.tagName) {
-                    "uses-permission", "uses-permission-sdk-23" -> permissions.add(nameVal)
-                    "uses-feature" -> features.add(nameVal)
-                    "meta-data" -> metaDataNames.add(nameVal)
+                if (chunk.tagName == "application" && chunk.extractNativeLibs != null) {
+                    extractNativeLibs = chunk.extractNativeLibs
                 }
+                if (chunk.isSplitRequired) {
+                    isSplitRequired = true
+                }
+                if (chunk.tagName == "intent-filter") {
+                    inFilter = true
+                    fMain = false
+                    fLauncher = false
+                    fVrOrInfo = false
+                }
+
+                val nameVal = chunk.attrs["name"]
+                if (nameVal != null) {
+                    val lower = nameVal.lowercase()
+                    if (lower.startsWith("com.oculus.") ||
+                        lower.startsWith("oculus.") ||
+                        lower.startsWith("com.meta.xr.") ||
+                        lower.startsWith("org.khronos.openxr.")
+                    ) {
+                        hasMetaQuestManifest = true
+                    }
+
+                    when (chunk.tagName) {
+                        "uses-permission", "uses-permission-sdk-23" -> permissions.add(nameVal)
+                        "uses-feature" -> {
+                            features.add(nameVal)
+                            if (chunk.requiredTrueAttrOffset >= 0 && isStrictVrRequirementName(nameVal)) {
+                                strictVrRequirementCount++
+                            }
+                        }
+                        "uses-library" -> {
+                            if (chunk.requiredTrueAttrOffset >= 0 && isStrictVrRequirementName(nameVal)) {
+                                strictVrRequirementCount++
+                            }
+                        }
+                        "meta-data" -> {
+                            metaDataNames.add(nameVal)
+                            if (nameVal in SPLIT_META_NAMES_TO_STRIP) {
+                                hasSplitsMeta = true
+                            }
+                            if (lower.startsWith("unity.") || lower.startsWith("unityplayer.")) {
+                                hasUnityActivity = true
+                            }
+                            if (lower.startsWith("com.epicgames.ue4.") || lower.startsWith("com.epicgames.unreal.")) {
+                                hasUnrealActivity = true
+                            }
+                            if (nameVal == "com.samsung.android.vr.application.mode" &&
+                                chunk.attrs["value"].equals("vr_only", ignoreCase = true)
+                            ) {
+                                hasVrOnlyModeMeta = true
+                                hasMetaQuestManifest = true
+                            }
+                        }
+                        "activity", "activity-alias" -> {
+                            if (nameVal.contains("UnityPlayer", ignoreCase = true)) {
+                                hasUnityActivity = true
+                            }
+                            if (nameVal.contains("epicgames.ue4", ignoreCase = true) ||
+                                nameVal.contains("epicgames.unreal", ignoreCase = true) ||
+                                nameVal.endsWith(".GameActivity")
+                            ) {
+                                hasUnrealActivity = true
+                            }
+                        }
+                        "action" -> {
+                            if (inFilter && nameVal == ACTION_MAIN) fMain = true
+                        }
+                        "category" -> {
+                            if (nameVal == CATEGORY_LAUNCHER) {
+                                hasAnyLauncherCategory = true
+                                if (inFilter) fLauncher = true
+                            } else if (nameVal == CATEGORY_OCULUS_VR || nameVal == CATEGORY_INFO) {
+                                if (inFilter) fVrOrInfo = true
+                                if (nameVal == CATEGORY_OCULUS_VR) hasMetaQuestManifest = true
+                            }
+                        }
+                    }
+                }
+            } else if (chunk.type == RES_XML_END_ELEMENT_TYPE && chunk.tagName == "intent-filter" && inFilter) {
+                if (fMain && fVrOrInfo && !fLauncher) {
+                    hasMainWithVrOrInfoOnly = true
+                }
+                inFilter = false
             }
         }
-        return InspectInfo(permissions, features, metaDataNames)
+
+        return InspectInfo(
+            permissions = permissions,
+            features = features,
+            metaDataNames = metaDataNames,
+            extractNativeLibs = extractNativeLibs,
+            isSplitRequired = isSplitRequired,
+            hasSplitsMeta = hasSplitsMeta,
+            hasUnityActivity = hasUnityActivity,
+            hasUnrealActivity = hasUnrealActivity,
+            hasMetaQuestManifest = hasMetaQuestManifest,
+            strictVrRequirementCount = strictVrRequirementCount,
+            hasVrOnlyModeMeta = hasVrOnlyModeMeta,
+            missingPhoneLauncherCategory = hasMainWithVrOrInfoOnly && !hasAnyLauncherCategory,
+        )
     }
 
     private fun parseAxml(data: ByteArray): ParsedAxml {
@@ -385,6 +733,11 @@ object BinaryXmlPatcher {
                     val rawBytes = data.copyOfRange(offset, offset + chunkSize)
                     var tagName: String? = null
                     val attrs = mutableMapOf<String, String>()
+                    var extractNativeLibs: Boolean? = null
+                    var isSplitRequired = false
+                    var isSplitRequiredAttrOffset = -1
+                    var requiredTrueAttrOffset = -1
+                    var valueStringAttrOffset = -1
 
                     if (chunkType == RES_XML_START_NAMESPACE_TYPE && chunkSize >= 24) {
                         buf.position(offset + 16)
@@ -414,13 +767,43 @@ object BinaryXmlPatcher {
                             /* res0 */ buf.get()
                             val tvType = buf.get().toInt() and 0xFF
                             val tvData = buf.int
-                            val aName = strings.getOrNull(aNameIdx) ?: continue
+
+                            val aResId = resourceIds.getOrNull(aNameIdx) ?: 0
+                            val rawAttrName = strings.getOrNull(aNameIdx).orEmpty()
                             val aVal = when {
                                 aRawValueIdx in strings.indices -> strings[aRawValueIdx]
                                 tvType == TYPE_STRING && tvData in strings.indices -> strings[tvData]
                                 else -> tvData.toString()
                             }
-                            attrs[aName] = aVal
+
+                            if (rawAttrName.isNotEmpty()) {
+                                attrs[rawAttrName] = aVal
+                            }
+                            when (aResId) {
+                                ATTR_RES_NAME -> attrs["name"] = aVal
+                                ATTR_RES_VALUE -> {
+                                    attrs["value"] = aVal
+                                    if (tvType == TYPE_STRING) {
+                                        valueStringAttrOffset = aPos - offset
+                                    }
+                                }
+                                ATTR_RES_REQUIRED -> {
+                                    if (tvType == TYPE_INT_BOOLEAN && tvData != 0) {
+                                        requiredTrueAttrOffset = aPos - offset
+                                    }
+                                }
+                                ATTR_RES_EXTRACT_NATIVE_LIBS -> {
+                                    if (tvType == TYPE_INT_BOOLEAN) {
+                                        extractNativeLibs = tvData != 0
+                                    }
+                                }
+                                ATTR_RES_IS_SPLIT_REQUIRED -> {
+                                    if (tvType == TYPE_INT_BOOLEAN && tvData != 0) {
+                                        isSplitRequired = true
+                                        isSplitRequiredAttrOffset = aPos - offset
+                                    }
+                                }
+                            }
                         }
                     } else if (chunkType == RES_XML_END_ELEMENT_TYPE && chunkSize >= 24) {
                         buf.position(offset + 20)
@@ -428,7 +811,19 @@ object BinaryXmlPatcher {
                         tagName = strings.getOrNull(nameIdx)
                     }
 
-                    xmlChunks.add(RawXmlChunk(chunkType, rawBytes, tagName, attrs))
+                    xmlChunks.add(
+                        RawXmlChunk(
+                            type = chunkType,
+                            rawBytes = rawBytes,
+                            tagName = tagName,
+                            attrs = attrs,
+                            extractNativeLibs = extractNativeLibs,
+                            isSplitRequired = isSplitRequired,
+                            isSplitRequiredAttrOffset = isSplitRequiredAttrOffset,
+                            requiredTrueAttrOffset = requiredTrueAttrOffset,
+                            valueStringAttrOffset = valueStringAttrOffset,
+                        )
+                    )
                 }
             }
 
@@ -499,7 +894,6 @@ object BinaryXmlPatcher {
                 stringData.write(0)
             }
         }
-        // Pad string data to 4-byte boundary
         while (stringData.size() % 4 != 0) {
             stringData.write(0)
         }

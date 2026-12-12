@@ -333,7 +333,13 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
         val importDir = File(appContext.filesDir, "imports").apply { mkdirs() }
         importDir.listFiles()?.forEach { it.delete() }
         val sanitized = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val destFile = File(importDir, if (sanitized.endsWith(".apk", ignoreCase = true)) sanitized else "$sanitized.apk")
+        val lower = sanitized.lowercase()
+        val hasArchiveExt = lower.endsWith(".apk") ||
+            lower.endsWith(".apks") ||
+            lower.endsWith(".xapk") ||
+            lower.endsWith(".apkm") ||
+            lower.endsWith(".zip")
+        val destFile = File(importDir, if (hasArchiveExt) sanitized else "$sanitized.apk")
 
         appContext.contentResolver.openInputStream(uri)?.use { input ->
             destFile.outputStream().buffered(64 * 1024).use { output ->

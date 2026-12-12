@@ -44,12 +44,13 @@
 
 | Module | Capability | Implementation |
 | :--- | :--- | :--- |
-| 📦 **APK Inspector** | Zero-permission `.apk` import via Android Storage Access Framework (`OpenDocument`) | Reads package ID, SDK versions, ABIs, DEX count & game engine (`Unity`, `Unreal`, `Godot`, `Native`) |
-| 🧬 **Binary Manifest Patcher** | Pure-Kotlin compiled `AndroidManifest.xml` (AXML) surgical patcher | Appends OpenXR permissions, optional hardware features & VR `<meta-data>` without breaking string indices |
+| 📦 **Universal APK & Split Bundle Inspector** | Zero-permission `.apk`, `.apks`, and `.xapk` import via Storage Access Framework (`OpenDocument`) | Detects `Unity (IL2CPP/Mono)`, `Unreal Engine 4/5`, `Godot`, `Meta Quest / OpenXR`, `Cocos2d`, `Flutter` & native ABIs |
+| 🧩 **Split APK Auto-Merger** | Merges multi-APK game bundles (`base.apk` + ABI native `.so` + asset packs) into one standalone APK | Automatically picks the matching device ABI, strips `isSplitRequired` / `com.android.vending.splits*` flags & warns on missing native splits |
+| 🎮 **Game-Safe Universal & Meta VR Patcher** | Engine-aware binary `AndroidManifest.xml` (AXML) surgical patcher | Skips crashing GearVR `vr_only` flags in Game-Safe mode, injects boolean `unityplayer.SkipPermissionsDialog`, relaxes strict Quest `required="true"` features/libraries & adds missing phone `LAUNCHER` icons |
 | ✋ **Hand Tracking (V2)** | Injects `XR_EXT_hand_tracking` metadata & `CAMERA` / `HAND_TRACKING` flags | Configurable frequency (`30Hz`, `60Hz`, `90Hz V2`) + pinch-to-click input mapping |
 | 🧭 **Gyroscope Head Tracking** | High-sampling-rate sensor fusion config & live hardware preview | Supports `3DoF` rotation and `6DoF` neck-model fusion, sensitivity scaling & yaw drift correction |
 | 🥽 **Curved Split-Screen Optics** | Dual side-by-side stereo lens profile + bundled OpenGL ES 3.0 barrel distortion shader | Tunable Brown-Conrady curvature (`k1`, `k2`), IPD (`54–74 mm`), FOV (`72–118°`) & chromatic aberration fix |
-| 🔐 **Streaming v1 + v2 Signer** | Pure-Kotlin 64 KB streaming ZIP writer, 4B/16KB `zipalign`, and RSA-2048 signer | Handles large game APKs with minimal RAM (2 MiB deflate spill) & passes Android 15/16 `apksigner` and `zipalign` |
+| 🔐 **Streaming v1 + v2 Signer** | Pure-Kotlin 64 KB streaming ZIP writer, 4B/16KB `zipalign`, and RSA-2048 signer | Preserves uncompressed `.pak`/`.assets`/`.ress`/`.unity3d`/`.pck` game packs & 16 KB aligned `.so` libs with RFC 72-byte JAR manifest wrapping |
 | 📲 **Direct Installer & Vault** | Built-in `FileProvider` package installer launcher, SAF export & manifest diff viewer | Keeps a local history of signed APKs with SHA-256 certificate fingerprints |
 
 ---
@@ -58,10 +59,10 @@
 
 ```mermaid
 flowchart LR
-    A[📂 Import APK\nSAF OpenDocument] --> B[🔍 Inspect Archive\nPackageManager + ZipFile]
-    B --> C[🧬 Patch Binary XML\nAndroidManifest.xml AXML]
+    A[📂 Import APK / XAPK / APKS\nSAF OpenDocument] --> B[🧩 Inspect & Merge Splits\nUnity / Unreal / Meta VR]
+    B --> C[🧬 Patch Binary XML\nSafe AXML + Relax VR Reqs]
     C --> D[🎨 Inject VR Assets\nvr_profile.json + GLSL Shader]
-    D --> E[⚡ Stream & Align\n4B resources.arsc / 16KB .so]
+    D --> E[⚡ Stream & Align\n4B Packs / 16KB Native .so]
     E --> F[🔐 Sign APK\nv1 JAR + v2 APK Sig Block 42]
     F --> G[✅ Verify & Install\nFileProvider → PackageInstaller]
 ```

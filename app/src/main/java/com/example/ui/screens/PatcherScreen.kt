@@ -72,12 +72,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.ApkInspectResult
+import com.example.model.CompatibilityDiagnostic
 import com.example.model.GyroDofMode
 import com.example.model.HandTrackingMode
 import com.example.model.PatchStepLog
 import com.example.model.PatchedApkRecord
 import com.example.model.StepStatus
+import com.example.model.VrCompatibilityMode
 import com.example.model.VrPatchConfig
+import com.example.model.WarningSeverity
 import com.example.system.PermissionAndInstallManager
 import com.example.ui.XrPatcherUiState
 import com.example.ui.components.StereoLensCanvas
@@ -167,11 +170,42 @@ fun PatcherScreen(
                         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     ) {
                         Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                            // Compatibility Mode (Unity / Unreal / Godot / Meta VR / Any App)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Compatibility Mode",
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                ChipRow(
+                                    options = VrCompatibilityMode.entries,
+                                    selected = uiState.config.compatibilityMode,
+                                    labelOf = { it.label },
+                                    onSelect = { mode ->
+                                        onUpdateConfig { it.copy(compatibilityMode = mode) }
+                                    },
+                                )
+                                Text(
+                                    text = uiState.config.compatibilityMode.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
+
                             // OpenXR
                             SettingSwitchRow(
                                 icon = Icons.Rounded.ViewInAr,
                                 title = "OpenXR Support",
-                                subtitle = "Add OpenXR permissions, headtracking & VR mode flags",
+                                subtitle = "Add OpenXR permissions, headtracking & engine-safe VR config",
                                 checked = uiState.config.enableOpenXr,
                                 testTag = "toggle_openxr",
                                 onCheckedChange = { v -> onUpdateConfig { it.copy(enableOpenXr = v) } },
@@ -222,9 +256,9 @@ fun PatcherScreen(
                                             .padding(horizontal = 16.dp, vertical = 12.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        if (uiState.config.enableOpenXr) {
+                                        if (uiState.config.enableOpenXr && uiState.config.compatibilityMode == VrCompatibilityMode.HEADSET_NATIVE) {
                                             CompactToggleRow(
-                                                title = "Force VR-Only Mode",
+                                                title = "Force VR-Only Mode (Quest/GearVR)",
                                                 checked = uiState.config.forceVrOnlyMode,
                                                 onCheckedChange = { v -> onUpdateConfig { it.copy(forceVrOnlyMode = v) } },
                                             )
@@ -467,9 +501,9 @@ private fun ApkSourceCard(
                         }
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "No APK selected", style = MaterialTheme.typography.titleMedium)
+                        Text(text = "No APK or bundle selected", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Choose any Android .apk file from your device storage.",
+                            text = "Choose any .apk, .apks, or .xapk file (Unity, Unreal Engine, Godot, Meta VR, or standard Android apps).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -545,9 +579,73 @@ private fun ApkSourceCard(
                     InfoPill(importedApk.detectedEngine)
                     InfoPill("SDK ${importedApk.minSdk}–${importedApk.targetSdk}")
                     if (importedApk.nativeAbis.isNotEmpty()) {
-                        InfoPill(importedApk.nativeAbis.first())
+                        InfoPill(importedApk.nativeAbis.joinToString(", "))
+                    }
+                    if (importedApk.isSplitBundle) {
+                        InfoPill("Split Bundle")
                     }
                 }
+
+                if (importedApk.diagnostics.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        importedApk.diagnostics.forEach { diag ->
+                            DiagnosticNoticeBox(diag)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticNoticeBox(diagnostic: CompatibilityDiagnostic) {
+    val containerColor = when (diagnostic.severity) {
+        WarningSeverity.CRITICAL -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+        WarningSeverity.WARNING -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+        WarningSeverity.INFO -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+    }
+    val contentColor = when (diagnostic.severity) {
+        WarningSeverity.CRITICAL -> MaterialTheme.colorScheme.onErrorContainer
+        WarningSeverity.WARNING -> MaterialTheme.colorScheme.onSecondaryContainer
+        WarningSeverity.INFO -> MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    val icon = when (diagnostic.severity) {
+        WarningSeverity.CRITICAL -> Icons.Rounded.ErrorOutline
+        WarningSeverity.WARNING -> Icons.Rounded.WarningAmber
+        WarningSeverity.INFO -> Icons.Rounded.Info
+    }
+
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = diagnostic.title,
+                tint = contentColor,
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .size(17.dp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = diagnostic.title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = contentColor,
+                )
+                Text(
+                    text = diagnostic.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = contentColor.copy(alpha = 0.9f),
+                )
             }
         }
     }

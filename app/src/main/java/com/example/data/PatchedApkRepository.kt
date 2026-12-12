@@ -10,6 +10,7 @@ import com.example.model.GyroDofMode
 import com.example.model.HandTrackingMode
 import com.example.model.ManifestPatchDiff
 import com.example.model.PatchedApkRecord
+import com.example.model.VrCompatibilityMode
 import com.example.model.VrPatchConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -28,6 +29,7 @@ class PatchedApkRepository(private val context: Context) {
 
     private object PrefKeys {
         val ENABLE_OPENXR = booleanPreferencesKey("enable_openxr")
+        val COMPAT_MODE = stringPreferencesKey("compat_mode")
         val ENABLE_HANDS = booleanPreferencesKey("enable_hands")
         val HAND_MODE = stringPreferencesKey("hand_mode")
         val PINCH_CLICK = booleanPreferencesKey("pinch_click")
@@ -41,13 +43,16 @@ class PatchedApkRepository(private val context: Context) {
         val IPD = floatPreferencesKey("ipd_mm")
         val FOV = floatPreferencesKey("fov_deg")
         val CHROMATIC = booleanPreferencesKey("chromatic_fix")
-        val FORCE_VR = booleanPreferencesKey("force_vr_only")
+        val FORCE_VR = booleanPreferencesKey("force_vr_only_v2")
         val TAP_TRIGGER = booleanPreferencesKey("tap_screen_trigger")
     }
 
     val configFlow: Flow<VrPatchConfig> = context.xrPrefsDataStore.data.map { p ->
         VrPatchConfig(
             enableOpenXr = p[PrefKeys.ENABLE_OPENXR] ?: true,
+            compatibilityMode = p[PrefKeys.COMPAT_MODE]?.let { name ->
+                VrCompatibilityMode.entries.find { it.name == name }
+            } ?: VrCompatibilityMode.SAFE_UNIVERSAL,
             enableHandTracking = p[PrefKeys.ENABLE_HANDS] ?: true,
             handTrackingMode = p[PrefKeys.HAND_MODE]?.let { name ->
                 HandTrackingMode.entries.find { it.name == name }
@@ -65,7 +70,7 @@ class PatchedApkRepository(private val context: Context) {
             ipdMm = p[PrefKeys.IPD] ?: 63.0f,
             fovDegrees = p[PrefKeys.FOV] ?: 96f,
             chromaticAberrationFix = p[PrefKeys.CHROMATIC] ?: true,
-            forceVrOnlyMode = p[PrefKeys.FORCE_VR] ?: true,
+            forceVrOnlyMode = p[PrefKeys.FORCE_VR] ?: false,
             tapScreenToTrigger = p[PrefKeys.TAP_TRIGGER] ?: true,
         )
     }
@@ -73,6 +78,7 @@ class PatchedApkRepository(private val context: Context) {
     suspend fun saveConfig(config: VrPatchConfig) {
         context.xrPrefsDataStore.edit { p ->
             p[PrefKeys.ENABLE_OPENXR] = config.enableOpenXr
+            p[PrefKeys.COMPAT_MODE] = config.compatibilityMode.name
             p[PrefKeys.ENABLE_HANDS] = config.enableHandTracking
             p[PrefKeys.HAND_MODE] = config.handTrackingMode.name
             p[PrefKeys.PINCH_CLICK] = config.pinchToClick
