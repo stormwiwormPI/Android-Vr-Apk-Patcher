@@ -6,6 +6,7 @@ import android.app.Application;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.ImageFormat;
 import android.graphics.PixelFormat;
 import android.hardware.camera2.CameraCaptureSession;
@@ -590,6 +591,15 @@ public final class PhoneXrOverlay {
         private boolean isFrontCamera = false;
         private int sensorOrientation = 90;
 
+        // MediaPipe hand-landmark path (21 points / hand). Falls back to the colour tracker if unavailable.
+        private HandLandmarkEngine mp = null;
+        private boolean mpTried = false;
+        private boolean mpWanted = false;
+        private Bitmap mpBitmap = null;
+        private int[] mpPixels = null;
+        private boolean pinchStateL = false, pinchStateR = false;
+        private boolean gripStateL = false, gripStateR = false;
+
         // Reusable buffers (zero GC allocation per frame)
         private final byte[] mask = new byte[GRID_N];
         private final byte[] cleanMask = new byte[GRID_N];
@@ -630,6 +640,11 @@ public final class PhoneXrOverlay {
             cameraDevice = null;
             try { if (imageReader != null) imageReader.close(); } catch (Throwable ignored) {}
             imageReader = null;
+            if (mp != null) {
+                try { mp.close(); } catch (Throwable ignored) {}
+                mp = null;
+                mpTried = false;
+            }
             if (thread != null) {
                 try { thread.quitSafely(); } catch (Throwable ignored) {}
                 thread = null;
@@ -662,7 +677,8 @@ public final class PhoneXrOverlay {
                         isFrontCamera = (wantedFacing == CameraCharacteristics.LENS_FACING_FRONT);
                         Integer orient = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
                         sensorOrientation = (orient != null) ? orient : 90;
-                        chosenSize = pickBestSmallSize(sizes);
+                        mpWanted = isMediaPipeAvailable();
+                        chosenSize = pickBestSmallSize(sizes, mpWanted ? 640 * 480 : 320 * 240);
                         break;
                     }
                 }
@@ -747,7 +763,16 @@ public final class PhoneXrOverlay {
             }
         }
 
-        private static Size pickBestSmallSize(Size[] sizes) {
+        private static boolean isMediaPipeAvailable() {
+            try {
+                Class.forName("com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker");
+                return true;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
+        private static Size pickBestSmallSize(Size[] sizes, int targetArea) {
             Size best = sizes[0];
             int bestScore = Integer.MAX_VALUE;
             for (Size s : sizes) {
@@ -755,7 +780,7 @@ public final class PhoneXrOverlay {
                 int h = s.getHeight();
                 if (w < 160 || h < 120) continue;
                 int area = w * h;
-                int score = Math.abs(area - (320 * 240));
+                int score = Math.abs(area - targetArea);
                 if (score < bestScore) {
                     bestScore = score;
                     best = s;
@@ -773,6 +798,19 @@ public final class PhoneXrOverlay {
             int w = img.getWidth();
             int h = img.getHeight();
             if (w <= 0 || h <= 0) return;
+
+            if (mpWanted && !mpTried) {
+                mpTried = true;
+                try { mp = HandLandmarkEngine.tryCreate(appContext); } catch (Throwable ignored) { mp = null; }
+            }
+            if (mp != null) {
+                try {
+                    processFrameMediaPipe(img, planes, w, h);
+                    return;
+                } catch (Throwable ignored) {
+                    // fall through to the colour tracker for this frame
+                }
+            }
 
             ByteBuffer yBuf = planes[0].getBuffer();
             ByteBuffer uBuf = planes[1].getBuffer();
@@ -991,6 +1029,159 @@ public final class PhoneXrOverlay {
                     gripR = false;
                     if (missR > 20) hasRight = false;
                 }
+            }
+
+            if (foundL || foundR || missL <= 8 || missR <= 8) {
+                pushControllerState(
+                    foundL, smLX, smLY, smLZ, pinchL, gripL,
+                    foundR, smRX, smRY, smRZ, pinchR, gripR,
+                    0f, 0f
+                );
+            }
+        }
+
+        private int displayRotation() {
+            try {
+                WindowManager wm = (WindowManager) appContext.getSystemService(Context.WINDOW_SERVICE);
+                return wm.getDefaultDisplay().getRotation();
+            } catch (Throwable t) {
+                return Surface.ROTATION_90;
+            }
+        }
+
+        private static float dist(HandLandmarkEngine.Hand hd, int a, int b, float w, float h) {
+            float dx = (hd.x[a] - hd.x[b]) * w;
+            float dy = (hd.y[a] - hd.y[b]) * h;
+            return (float) Math.sqrt(dx * dx + dy * dy);
+        }
+
+        /** YUV_420_888 -> upright ARGB bitmap (landscape: sensor image is upright, or 180deg for reverse landscape). */
+        private Bitmap yuvToBitmap(Image.Plane[] planes, int w, int h, boolean rotate180) {
+            if (mpBitmap == null || mpBitmap.getWidth() != w || mpBitmap.getHeight() != h) {
+                mpBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                mpPixels = new int[w * h];
+            }
+            ByteBuffer yBuf = planes[0].getBuffer();
+            ByteBuffer uBuf = planes[1].getBuffer();
+            ByteBuffer vBuf = planes[2].getBuffer();
+            int yRs = planes[0].getRowStride(), yPs = planes[0].getPixelStride();
+            int uRs = planes[1].getRowStride(), uPs = planes[1].getPixelStride();
+            int vRs = planes[2].getRowStride(), vPs = planes[2].getPixelStride();
+            int yCap = yBuf.capacity(), uCap = uBuf.capacity(), vCap = vBuf.capacity();
+            for (int y = 0; y < h; y++) {
+                int yRow = y * yRs;
+                int uRow = (y >> 1) * uRs;
+                int vRow = (y >> 1) * vRs;
+                int dstRow = (rotate180 ? (h - 1 - y) : y) * w;
+                for (int x = 0; x < w; x++) {
+                    int yi = yRow + x * yPs;
+                    int ui = uRow + (x >> 1) * uPs;
+                    int vi = vRow + (x >> 1) * vPs;
+                    int yy = 0, cb = 128, cr = 128;
+                    if (yi < yCap) yy = yBuf.get(yi) & 0xFF;
+                    if (ui < uCap) cb = (uBuf.get(ui) & 0xFF) - 128;
+                    if (vi < vCap) cr = (vBuf.get(vi) & 0xFF) - 128;
+                    int r = yy + ((91881 * cr) >> 16);
+                    int g = yy - ((22554 * cb + 46802 * cr) >> 16);
+                    int b = yy + ((116130 * cb) >> 16);
+                    r = r < 0 ? 0 : (r > 255 ? 255 : r);
+                    g = g < 0 ? 0 : (g > 255 ? 255 : g);
+                    b = b < 0 ? 0 : (b > 255 ? 255 : b);
+                    int dx = rotate180 ? (w - 1 - x) : x;
+                    mpPixels[dstRow + dx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+            mpBitmap.setPixels(mpPixels, 0, w, 0, 0, w, h);
+            return mpBitmap;
+        }
+
+        /**
+         * Real hand tracking: 21 landmarks per hand from MediaPipe.
+         *  - Controller position = palm centre (wrist + 4 knuckles), depth from apparent hand size.
+         *  - Pinch (thumb tip touching index tip) = Trigger Click, with hysteresis so it does not flicker.
+         *  - Grip = fist, or thumb touching the middle finger.
+         */
+        private void processFrameMediaPipe(Image img, Image.Plane[] planes, int w, int h) {
+            boolean rotate180 = (displayRotation() == Surface.ROTATION_270);
+            Bitmap bmp = yuvToBitmap(planes, w, h, rotate180);
+            java.util.List<HandLandmarkEngine.Hand> hands = mp.detect(bmp);
+
+            boolean foundL = false, foundR = false;
+            float lx = 0, ly = 0, lz = 0, rx = 0, ry = 0, rz = 0;
+            float lPinchRatio = 1f, rPinchRatio = 1f, lMidRatio = 1f, rMidRatio = 1f, lFist = 2f, rFist = 2f;
+
+            // Decide which detected hand is Left / Right.
+            int n = Math.min(2, hands.size());
+            int leftIdx = -1, rightIdx = -1;
+            float[] cx = new float[2];
+            for (int i = 0; i < n; i++) {
+                HandLandmarkEngine.Hand hd = hands.get(i);
+                float px = (hd.x[0] + hd.x[5] + hd.x[9] + hd.x[13] + hd.x[17]) / 5f;
+                cx[i] = isFrontCamera ? 1f - px : px; // image-space x as seen by the wearer
+            }
+            if (n == 2) {
+                if (cx[0] <= cx[1]) { leftIdx = 0; rightIdx = 1; } else { leftIdx = 1; rightIdx = 0; }
+            } else if (n == 1) {
+                // MediaPipe assumes a mirrored image; ours is not, so its label is swapped.
+                String label = hands.get(0).label;
+                boolean labelSaysRight = "Left".equalsIgnoreCase(label);
+                boolean useLabel = !label.isEmpty() && hands.get(0).score >= 0.6f;
+                boolean isRight;
+                if (hasLeft && !hasRight && Math.abs((cx[0] * 2f - 1f) - smLX) < 0.45f) isRight = false;
+                else if (hasRight && !hasLeft && Math.abs((cx[0] * 2f - 1f) - smRX) < 0.45f) isRight = true;
+                else isRight = useLabel ? labelSaysRight : (cx[0] >= 0.5f);
+                if (isRight) rightIdx = 0; else leftIdx = 0;
+            }
+
+            for (int side = 0; side < 2; side++) {
+                int idx = (side == 0) ? leftIdx : rightIdx;
+                if (idx < 0) continue;
+                HandLandmarkEngine.Hand hd = hands.get(idx);
+                float palmX = (hd.x[0] + hd.x[5] + hd.x[9] + hd.x[13] + hd.x[17]) / 5f;
+                float palmY = (hd.y[0] + hd.y[5] + hd.y[9] + hd.y[13] + hd.y[17]) / 5f;
+                if (isFrontCamera) palmX = 1f - palmX;
+                float sx = Math.max(-1f, Math.min(1f, palmX * 2f - 1f));
+                float sy = Math.max(-1f, Math.min(1f, 1f - palmY * 2f));
+                float size = Math.max(1f, dist(hd, 0, 9, w, h)); // wrist -> middle knuckle
+                float sz = Math.max(-1f, Math.min(1f, (size / (float) h - 0.17f) * 5f));
+                float pinch = dist(hd, 4, 8, w, h) / size;   // thumb tip <-> index tip
+                float mid = dist(hd, 4, 12, w, h) / size;    // thumb tip <-> middle tip
+                float fist = (dist(hd, 8, 0, w, h) + dist(hd, 12, 0, w, h)
+                    + dist(hd, 16, 0, w, h) + dist(hd, 20, 0, w, h)) / (4f * size);
+                if (side == 0) {
+                    foundL = true; lx = sx; ly = sy; lz = sz; lPinchRatio = pinch; lMidRatio = mid; lFist = fist;
+                } else {
+                    foundR = true; rx = sx; ry = sy; rz = sz; rPinchRatio = pinch; rMidRatio = mid; rFist = fist;
+                }
+            }
+
+            final float alpha = 0.55f;
+            if (foundL) {
+                missL = 0;
+                if (!hasLeft) { smLX = lx; smLY = ly; smLZ = lz; hasLeft = true; }
+                else { smLX += (lx - smLX) * alpha; smLY += (ly - smLY) * alpha; smLZ += (lz - smLZ) * alpha; }
+                // Hysteresis: close below 0.30, release above 0.45 (ratio of thumb-index gap to hand size)
+                pinchStateL = pinchStateL ? (lPinchRatio < 0.45f) : (lPinchRatio < 0.30f);
+                boolean midPinch = lMidRatio < 0.32f && lPinchRatio > 0.5f;
+                gripStateL = gripStateL ? (lFist < 1.40f || midPinch) : (lFist < 1.25f || midPinch);
+                pinchL = pinchStateL && !gripStateL;
+                gripL = gripStateL;
+            } else {
+                missL++;
+                if (missL > 5) { pinchL = false; gripL = false; pinchStateL = false; gripStateL = false; if (missL > 20) hasLeft = false; }
+            }
+            if (foundR) {
+                missR = 0;
+                if (!hasRight) { smRX = rx; smRY = ry; smRZ = rz; hasRight = true; }
+                else { smRX += (rx - smRX) * alpha; smRY += (ry - smRY) * alpha; smRZ += (rz - smRZ) * alpha; }
+                pinchStateR = pinchStateR ? (rPinchRatio < 0.45f) : (rPinchRatio < 0.30f);
+                boolean midPinch = rMidRatio < 0.32f && rPinchRatio > 0.5f;
+                gripStateR = gripStateR ? (rFist < 1.40f || midPinch) : (rFist < 1.25f || midPinch);
+                pinchR = pinchStateR && !gripStateR;
+                gripR = gripStateR;
+            } else {
+                missR++;
+                if (missR > 5) { pinchR = false; gripR = false; pinchStateR = false; gripStateR = false; if (missR > 20) hasRight = false; }
             }
 
             if (foundL || foundR || missL <= 8 || missR <= 8) {

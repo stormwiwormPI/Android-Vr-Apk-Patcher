@@ -239,3 +239,69 @@ androidComponents {
 
 
 
+
+// ---------------------------------------------------------------------------------------------
+// MediaPipe Hand Landmarker (bundled INTO patched games, not into this app).
+// `./gradlew :app:extractMediaPipe` resolves tasks-vision + its transitive deps and unpacks:
+//   build/mediapipe/jars/*.jar          (classes, compiled into the injected bridge dex files)
+//   build/mediapipe/jni/<abi>/*.so      (native libs injected into the patched APK)
+// ---------------------------------------------------------------------------------------------
+val mediaPipeRuntime by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  attributes {
+    attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
+  }
+}
+
+dependencies {
+  mediaPipeRuntime("com.google.mediapipe:tasks-vision:0.10.21")
+}
+
+abstract class ExtractMediaPipeTask : DefaultTask() {
+  @get:InputFiles
+  abstract val deps: ConfigurableFileCollection
+
+  @get:OutputDirectory
+  abstract val outDir: DirectoryProperty
+
+  @TaskAction
+  fun extract() {
+    val root = outDir.get().asFile
+    root.deleteRecursively()
+    val jars = File(root, "jars").also { it.mkdirs() }
+    var n = 0
+    deps.files.forEach { f ->
+      when (f.extension.lowercase()) {
+        "jar" -> f.copyTo(File(jars, "${n++}_${f.name}"), overwrite = true)
+        "aar" -> ZipFile(f).use { zip ->
+          val entries = zip.entries()
+          while (entries.hasMoreElements()) {
+            val e = entries.nextElement()
+            if (e.isDirectory) continue
+            val dest: File? = when {
+              e.name == "classes.jar" -> File(jars, "${n++}_${f.nameWithoutExtension}.jar")
+              e.name.startsWith("jni/") && e.name.endsWith(".so") -> {
+                val parts = e.name.split("/")
+                if (parts.size == 3) File(root, "jni/${parts[1]}/${parts[2]}") else null
+              }
+              else -> null
+            }
+            if (dest != null) {
+              dest.parentFile?.mkdirs()
+              zip.getInputStream(e).use { input -> dest.outputStream().use { input.copyTo(it) } }
+            }
+          }
+        }
+      }
+    }
+    check(File(root, "jni/arm64-v8a").listFiles()?.any { it.name.endsWith(".so") } == true) {
+      "MediaPipe native libraries were not found in the resolved dependencies"
+    }
+  }
+}
+
+tasks.register<ExtractMediaPipeTask>("extractMediaPipe") {
+  deps.from(mediaPipeRuntime)
+  outDir.set(layout.buildDirectory.dir("mediapipe"))
+}

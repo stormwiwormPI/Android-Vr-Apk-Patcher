@@ -14,11 +14,28 @@ PLATFORM_JAR="$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V 
 D8="$(ls -d "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -1)"
 TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-# 1) Java bridge -> xr_bridge.dex
+# 0) MediaPipe hand-landmark libs + model (bundled into patched games for real hand tracking)
+(cd "$ROOT" && ./gradlew --no-configuration-cache :app:extractMediaPipe)
+MP="$ROOT/app/build/mediapipe"
+MODEL_URL="https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+[ -s "$OUT/hand_landmarker.task" ] || curl -fsSL -o "$OUT/hand_landmarker.task" "$MODEL_URL"
+for abi in arm64-v8a armeabi-v7a; do
+  mkdir -p "$OUT/$abi"
+  [ -d "$MP/jni/$abi" ] && cp "$MP"/jni/$abi/*.so "$OUT/$abi/"
+done
+
+# 1) Java bridge (+ MediaPipe classes) -> xr_bridge.dex, xr_bridge2.dex, ...
 tmp="$(mktemp -d)"
-javac -source 8 -target 8 -cp "$PLATFORM_JAR" -d "$tmp/classes" "$ROOT/native_runtime/java/com/xrpatcher/runtime/PhoneXrOverlay.java"
-"$D8" --min-api 24 --lib "$PLATFORM_JAR" --output "$tmp" $(find "$tmp/classes" -name '*.class')
-cp "$tmp/classes.dex" "$OUT/xr_bridge.dex"
+CP="$PLATFORM_JAR:$(ls "$MP"/jars/*.jar | tr '\n' ':')"
+javac -source 8 -target 8 -cp "$CP" -d "$tmp/classes" "$ROOT"/native_runtime/java/com/xrpatcher/runtime/*.java
+rm -f "$OUT"/xr_bridge*.dex
+"$D8" --min-api 24 --lib "$PLATFORM_JAR" --output "$tmp" $(find "$tmp/classes" -name '*.class') "$MP"/jars/*.jar
+i=0
+for f in $(ls "$tmp"/classes*.dex | sort -V); do
+  if [ $i -eq 0 ]; then cp "$f" "$OUT/xr_bridge.dex"; else cp "$f" "$OUT/xr_bridge$((i+1)).dex"; fi
+  i=$((i+1))
+done
+echo "bridge dex files: $i"
 
 # 2) Native hybrid loader/runtime -> libopenxr_loader.so per ABI (16 KB page aligned)
 build() { # abi clang-triple

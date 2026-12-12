@@ -979,22 +979,77 @@ class ApkPatcherEngine(private val context: Context) {
                 }
             }
             if (injectedHybridAbis.isNotEmpty() && abisWithOriginalLoaderBackup.isEmpty()) {
-                val bridgeDexBytes = runCatching {
-                    context.assets.open("phone_openxr_runtime/xr_bridge.dex").use { it.readBytes() }
-                }.getOrNull()
-                if (bridgeDexBytes != null && bridgeDexBytes.isNotEmpty()) {
-                    val nextDexName = "classes${maxDexIndex + 1}.dex"
-                    if (seenNames.add(nextDexName)) {
+                // Bridge dex files: xr_bridge.dex (+ xr_bridge2.dex ... when MediaPipe classes need several dex files)
+                val bridgeAssets = runCatching { context.assets.list("phone_openxr_runtime")?.toList() }
+                    .getOrNull().orEmpty()
+                    .filter { it.startsWith("xr_bridge") && it.endsWith(".dex") }
+                    .sortedWith(compareBy({ it.length }, { it }))
+                var nextDexIndex = maxDexIndex + 1
+                val injectedDexNames = mutableListOf<String>()
+                for (assetName in bridgeAssets) {
+                    val dexBytes = runCatching {
+                        context.assets.open("phone_openxr_runtime/$assetName").use { it.readBytes() }
+                    }.getOrNull()
+                    if (dexBytes == null || dexBytes.isEmpty()) continue
+                    val dexName = "classes$nextDexIndex.dex"
+                    nextDexIndex++
+                    if (seenNames.add(dexName)) {
                         entrySources.add(
                             ApkSigner.ApkEntrySource.Memory(
-                                name = nextDexName,
-                                bytes = bridgeDexBytes,
+                                name = dexName,
+                                bytes = dexBytes,
                                 stored = false,
                                 alignment = 4,
                             )
                         )
-                        injectedBridgeDexName = nextDexName
-                        injectedAssetPaths.add("$nextDexName (PhoneXrOverlay bridge)")
+                        injectedDexNames.add(dexName)
+                    }
+                }
+                if (injectedDexNames.isNotEmpty()) {
+                    injectedBridgeDexName = injectedDexNames.first()
+                    injectedAssetPaths.add(
+                        "${injectedDexNames.joinToString(", ")} (PhoneXrOverlay bridge + MediaPipe hand tracking)"
+                    )
+                }
+
+                // MediaPipe hand-landmark model + native libraries (real 21-point hand tracking)
+                val modelBytes = runCatching {
+                    context.assets.open("phone_openxr_runtime/hand_landmarker.task").use { it.readBytes() }
+                }.getOrNull()
+                if (modelBytes != null && modelBytes.isNotEmpty() && config.enableHandTracking) {
+                    val modelPath = "assets/xr_patcher/hand_landmarker.task"
+                    if (seenNames.add(modelPath)) {
+                        entrySources.add(
+                            ApkSigner.ApkEntrySource.Memory(
+                                name = modelPath,
+                                bytes = modelBytes,
+                                stored = true,
+                                alignment = 4,
+                            )
+                        )
+                        injectedAssetPaths.add("$modelPath (MediaPipe hand model)")
+                    }
+                    for (abi in injectedHybridAbis) {
+                        val libNames = runCatching { context.assets.list("phone_openxr_runtime/$abi")?.toList() }
+                            .getOrNull().orEmpty()
+                            .filter { it.endsWith(".so") && !it.equals("libopenxr_loader.so", ignoreCase = true) }
+                        for (libName in libNames) {
+                            val libPath = "lib/$abi/$libName"
+                            val libBytes = runCatching {
+                                context.assets.open("phone_openxr_runtime/$abi/$libName").use { it.readBytes() }
+                            }.getOrNull() ?: continue
+                            if (libBytes.isNotEmpty() && seenNames.add(libPath)) {
+                                entrySources.add(
+                                    ApkSigner.ApkEntrySource.Memory(
+                                        name = libPath,
+                                        bytes = libBytes,
+                                        stored = true,
+                                        alignment = 16384,
+                                    )
+                                )
+                                injectedAssetPaths.add("$libPath (MediaPipe)")
+                            }
+                        }
                     }
                 }
             }
