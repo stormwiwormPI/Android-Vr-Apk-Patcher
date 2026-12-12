@@ -126,9 +126,9 @@ vec2 distortLens(vec2 p, float scale) {
 
 ---
 
-## 🥽 VR Optics & Preview
+## 🥽 VR Optics Presets
 
-Use the **VR Preview** tab inside the app to calibrate lens curvature and head tracking before patching:
+Choose an optics preset or fine-tune curvature (`k1`/`k2`), IPD, and FOV directly inside the **Patcher** tab:
 
 | Preset | Curvature `k1` | Edge Curve `k2` | IPD | Field of View | Best For |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -136,8 +136,7 @@ Use the **VR Preview** tab inside the app to calibrate lens curvature and head t
 | **Comfort** | `0.16` | `0.12` | `64.0 mm` | `100°` | Low-distortion wide aspheric lenses |
 | **Wide** | `0.32` | `0.24` | `65.0 mm` | `110°` | High-curvature wide-FOV phone headsets |
 
-- **Live Gyroscope Fusion**: Reads `TYPE_GAME_ROTATION_VECTOR` / `TYPE_ROTATION_VECTOR` / `TYPE_GYROSCOPE` in real time (with touch-drag look fallback when testing on devices without a gyro).
-- **Fullscreen VR View**: Expand into a distraction-free dual-eye split-screen preview to check IPD and lens warp inside a headset.
+- **Hands as 2 VR Controllers**: Maps your Left and Right hands as 2 standard VR controllers (Pinch = Trigger Click) without injecting 3D hand-mesh extensions.
 - **Calm Light & Dark Mode**: Switch smoothly between soft mineral light and calm charcoal dark themes from the top bar.
 
 ---
@@ -192,15 +191,11 @@ app/src/main/java/com/example/
 ├── data/
 │   └── PatchedApkRepository.kt      # DataStore preferences & local patched APK vault index
 ├── system/
-│   ├── PermissionAndInstallManager.kt # Permission readiness & FileProvider PackageInstaller launcher
-│   └── GyroSensorController.kt      # Hardware SensorManager rotation vector & gyroscope telemetry
+│   └── PermissionAndInstallManager.kt # Permission readiness & FileProvider PackageInstaller launcher
 └── ui/
     ├── XrPatcherViewModel.kt        # Unidirectional StateFlow ViewModel
-    ├── components/
-    │   └── StereoLensCanvas.kt      # Real-time Brown-Conrady barrel curvature stereo renderer
     ├── screens/
     │   ├── PatcherScreen.kt         # 3-step APK patcher workflow
-    │   ├── VrPreviewScreen.kt       # Live VR optics & sensor sandbox + Fullscreen VR mode
     │   └── LibraryScreen.kt         # Permissions checklist, patched APK vault & manifest diff modal
     └── theme/
         ├── Color.kt                 # Calm Mineral Light & Soft Charcoal Dark palettes

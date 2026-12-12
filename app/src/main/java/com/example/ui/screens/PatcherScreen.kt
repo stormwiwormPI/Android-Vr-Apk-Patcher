@@ -84,7 +84,6 @@ import com.example.model.VrPatchConfig
 import com.example.model.WarningSeverity
 import com.example.system.PermissionAndInstallManager
 import com.example.ui.XrPatcherUiState
-import com.example.ui.components.StereoLensCanvas
 import java.util.Locale
 
 @Composable
@@ -155,6 +154,7 @@ fun PatcherScreen(
                     ApkSourceCard(
                         importedApk = uiState.importedApk,
                         isImporting = uiState.isImporting,
+                        importProgressText = uiState.importProgressText,
                         onImportApkClick = onImportApkClick,
                     )
                 }
@@ -217,14 +217,14 @@ fun PatcherScreen(
                                 color = MaterialTheme.colorScheme.outlineVariant,
                             )
 
-                            // Hand Tracking
+                            // Hand Controllers (Hands as 2 Touch Controllers, no 3D hand mesh)
                             SettingSwitchRow(
                                 icon = Icons.Rounded.PanTool,
-                                title = "Hand Tracking",
+                                title = "Hands as VR Controllers",
                                 subtitle = if (uiState.config.dualHandControllers) {
-                                    "2 controllers (Left & Right) • Pinch = Trigger Click"
+                                    "2 controllers (Left & Right) • Pinch = Trigger Click (no 3D hand mesh)"
                                 } else {
-                                    "Optical V2 hand tracking • Pinch = Trigger Click"
+                                    "Controller emulation • Pinch = Trigger Click"
                                 },
                                 checked = uiState.config.enableHandTracking,
                                 testTag = "toggle_hand_tracking",
@@ -276,6 +276,11 @@ fun PatcherScreen(
                                             text = uiState.config.abiMode.description,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        CompactToggleRow(
+                                            title = "Hybrid Phone + Quest OpenXR Runtime (2 Controllers)",
+                                            checked = uiState.config.embedPhoneOpenXrRuntime,
+                                            onCheckedChange = { v -> onUpdateConfig { it.copy(embedPhoneOpenXrRuntime = v) } },
                                         )
                                         CompactToggleRow(
                                             title = "Swap Quest OpenXR Loader to Khronos 1.1 (for Monado)",
@@ -344,7 +349,7 @@ fun PatcherScreen(
                                             )
                                             if (uiState.config.compatibilityMode == VrCompatibilityMode.SAFE_UNIVERSAL) {
                                                 CompactToggleRow(
-                                                    title = "Add CAMERA Permission (Opt-in Optical Hands)",
+                                                    title = "Camera Optical Hand Tracking Permission",
                                                     checked = uiState.config.injectCameraPermission,
                                                     onCheckedChange = { v -> onUpdateConfig { it.copy(injectCameraPermission = v) } },
                                                 )
@@ -429,21 +434,6 @@ fun PatcherScreen(
                                             modifier = Modifier.padding(bottom = 12.dp),
                                             verticalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(132.dp)
-                                                    .clip(RoundedCornerShape(12.dp)),
-                                            ) {
-                                                StereoLensCanvas(
-                                                    config = uiState.config,
-                                                    yawDeg = 0f,
-                                                    pitchDeg = 0f,
-                                                    rollDeg = 0f,
-                                                    showHudElements = true,
-                                                )
-                                            }
-                                            Spacer(Modifier.height(4.dp))
                                             LabeledSlider(
                                                 label = "Lens Curvature (k1)",
                                                 valueText = String.format(Locale.US, "%.2f", uiState.config.curvatureK1),
@@ -542,6 +532,7 @@ private fun SectionHeader(step: String, title: String) {
 private fun ApkSourceCard(
     importedApk: ApkInspectResult?,
     isImporting: Boolean,
+    importProgressText: String?,
     onImportApkClick: () -> Unit,
 ) {
     Card(
@@ -551,6 +542,34 @@ private fun ApkSourceCard(
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
+            if (isImporting) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.2.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = importProgressText ?: "Importing APK...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
             if (importedApk == null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -576,9 +595,6 @@ private fun ApkSourceCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    }
-                    if (isImporting) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -1018,7 +1034,13 @@ private fun CompactToggleRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(text = title, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+        )
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

@@ -20,12 +20,10 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Inventory2
-import androidx.compose.material.icons.outlined.RemoveRedEye
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.RemoveRedEye
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,11 +66,9 @@ import com.example.model.AppTab
 import com.example.model.PatchedApkRecord
 import com.example.system.PermissionAndInstallManager
 import com.example.ui.XrPatcherViewModel
-import com.example.ui.screens.ImmersiveVrOverlay
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.ManifestDiffDialog
 import com.example.ui.screens.PatcherScreen
-import com.example.ui.screens.VrPreviewScreen
 import com.example.ui.theme.XrPatcherTheme
 
 class MainActivity : ComponentActivity() {
@@ -102,22 +98,15 @@ private fun XrPatcherRoot(
         val window = (view.context as? Activity)?.window
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !uiState.isDarkTheme && !uiState.isImmersiveVrMode
-            controller.isAppearanceLightNavigationBars = !uiState.isDarkTheme && !uiState.isImmersiveVrMode
+            controller.isAppearanceLightStatusBars = !uiState.isDarkTheme
+            controller.isAppearanceLightNavigationBars = !uiState.isDarkTheme
         }
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    viewModel.refreshPermissions()
-                    if (uiState.selectedTab == AppTab.VR_PREVIEW || uiState.isImmersiveVrMode) {
-                        viewModel.startSensors()
-                    }
-                }
-                Lifecycle.Event.ON_PAUSE -> viewModel.stopSensors()
-                else -> Unit
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissions()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -154,7 +143,7 @@ private fun XrPatcherRoot(
         }
     }
 
-    BackHandler(enabled = uiState.selectedTab != AppTab.PATCHER && !uiState.isImmersiveVrMode) {
+    BackHandler(enabled = uiState.selectedTab != AppTab.PATCHER) {
         viewModel.selectTab(AppTab.PATCHER)
     }
 
@@ -172,16 +161,6 @@ private fun XrPatcherRoot(
     }
 
     XrPatcherTheme(darkTheme = uiState.isDarkTheme) {
-        if (uiState.isImmersiveVrMode) {
-            ImmersiveVrOverlay(
-                config = uiState.config,
-                telemetry = uiState.sensorTelemetry,
-                onRecenter = viewModel::recenterSensors,
-                onExit = { viewModel.setImmersiveVrMode(false) },
-            )
-            return@XrPatcherTheme
-        }
-
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useNavRail = maxWidth >= 680.dp
 
@@ -202,7 +181,6 @@ private fun XrPatcherRoot(
                                     Text(
                                         text = when (uiState.selectedTab) {
                                             AppTab.PATCHER -> "OpenXR APK Patcher"
-                                            AppTab.VR_PREVIEW -> "VR Optics & Sensor Preview"
                                             AppTab.LIBRARY -> "Permissions & Patched APKs"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
@@ -307,14 +285,6 @@ private fun XrPatcherRoot(
                                 onOpenPermissionsTab = { viewModel.selectTab(AppTab.LIBRARY) },
                             )
 
-                            AppTab.VR_PREVIEW -> VrPreviewScreen(
-                                config = uiState.config,
-                                telemetry = uiState.sensorTelemetry,
-                                onUpdateConfig = viewModel::updateConfig,
-                                onRecenter = viewModel::recenterSensors,
-                                onEnterImmersive = { viewModel.setImmersiveVrMode(true) },
-                            )
-
                             AppTab.LIBRARY -> LibraryScreen(
                                 readiness = uiState.readiness,
                                 records = uiState.records,
@@ -393,12 +363,10 @@ private fun XrPatcherRoot(
 
 private fun tabLabelRes(tab: AppTab): Int = when (tab) {
     AppTab.PATCHER -> R.string.nav_patcher
-    AppTab.VR_PREVIEW -> R.string.nav_preview
     AppTab.LIBRARY -> R.string.nav_library
 }
 
 private fun tabIcon(tab: AppTab, selected: Boolean) = when (tab) {
     AppTab.PATCHER -> if (selected) Icons.Rounded.Build else Icons.Outlined.Build
-    AppTab.VR_PREVIEW -> if (selected) Icons.Rounded.RemoveRedEye else Icons.Outlined.RemoveRedEye
     AppTab.LIBRARY -> if (selected) Icons.Rounded.Inventory2 else Icons.Outlined.Inventory2
 }

@@ -1,0 +1,61 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Android platform, build-tools and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          # compileSdk is 36.1; AGP can also fetch it itself if this name is unavailable
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36.1" || true
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Get OpenXR headers
+        run: |
+          mkdir -p "$RUNNER_TEMP/xr" && cd "$RUNNER_TEMP/xr"
+          curl -fsSL -o loader.aar https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.63/openxr_loader_for_android-1.1.63.aar
+          unzip -q loader.aar -d aar
+          HDR="$(find aar -name openxr.h | head -1)"
+          if [ -z "$HDR" ]; then
+            git clone --depth 1 https://github.com/KhronosGroup/OpenXR-SDK.git sdk
+            echo "OPENXR_INCLUDE=$PWD/sdk/include" >> "$GITHUB_ENV"
+          else
+            echo "OPENXR_INCLUDE=$(dirname "$(dirname "$HDR")")" >> "$GITHUB_ENV"
+          fi
+
+      - name: Rebuild runtime (dex + native .so) and assemble APK
+        run: |
+          chmod +x gradlew native_runtime/build_runtime.sh
+          ./native_runtime/build_runtime.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xr-patcher-debug-apk
+          path: |
+            app-debug.apk
+            app/build/outputs/apk/debug/*.apk
+
+      - name: Attach APK to the V1 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app-debug.apk "$RUNNER_TEMP/app-debug.apk"
+          gh release upload VrPatcherRelease "$RUNNER_TEMP/app-debug.apk" --clobber --repo "$GITHUB_REPOSITORY"

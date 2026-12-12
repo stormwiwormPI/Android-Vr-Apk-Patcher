@@ -51,6 +51,7 @@ data class CompatibilityDiagnostic(
 
 data class VrPatchConfig(
     val enableOpenXr: Boolean = true,
+    val embedPhoneOpenXrRuntime: Boolean = true,
     val swapToKhronosOpenXrLoader: Boolean = false,
     val compatibilityMode: VrCompatibilityMode = VrCompatibilityMode.SAFE_UNIVERSAL,
     val abiMode: AbiCompatibilityMode = AbiCompatibilityMode.AUTO_ALL_ARM,
@@ -58,7 +59,7 @@ data class VrPatchConfig(
     val bumpLegacyTargetSdkFor32Bit: Boolean = true,
     val bypassUnityXrBootCrash: Boolean = false,
     val enableHandTracking: Boolean = true,
-    val injectCameraPermission: Boolean = false,
+    val injectCameraPermission: Boolean = true,
     val dualHandControllers: Boolean = true,
     val handTrackingMode: HandTrackingMode = HandTrackingMode.HIGH,
     val pinchToClick: Boolean = true,
@@ -144,17 +145,6 @@ data class PatchedApkRecord(
     val diff: ManifestPatchDiff,
 )
 
-data class SensorTelemetry(
-    val yawDeg: Float = 0f,
-    val pitchDeg: Float = 0f,
-    val rollDeg: Float = 0f,
-    val gyroRateHz: Int = 0,
-    val hasGyroscope: Boolean = false,
-    val hasRotationVector: Boolean = false,
-    val hasAccelerometer: Boolean = false,
-    val isLive: Boolean = false,
-)
-
 data class PermissionReadiness(
     val canInstallPackages: Boolean = false,
     val hasCameraPermission: Boolean = false,
@@ -172,6 +162,5 @@ data class PermissionReadiness(
 
 enum class AppTab {
     PATCHER,
-    VR_PREVIEW,
     LIBRARY,
 }

@@ -6,6 +6,7 @@ import com.example.model.VrPatchConfig
 import com.example.patcher.ApkPatcherEngine
 import com.example.patcher.ApkSigner
 import com.example.patcher.BinaryXmlPatcher
+import com.example.patcher.ElfSonamePatcher
 import com.example.patcher.SplitApkMerger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -74,7 +75,7 @@ class ApkPatcherUnitTest {
         assertTrue("Should detect Meta Quest manifest", before.hasMetaQuestManifest)
         assertTrue("Should detect split required flag", before.isSplitRequired)
         assertTrue("Should detect splits meta-data", before.hasSplitsMeta)
-        assertEquals("Should detect 2 strict VR requirements", 2, before.strictVrRequirementCount)
+        assertEquals("Should detect 1 strict VR uses-library requirement (keeping uses-feature headtracking intact)", 1, before.strictVrRequirementCount)
         assertTrue("Should detect vr_only mode", before.hasVrOnlyModeMeta)
         assertTrue("Should detect missing phone LAUNCHER category", before.missingPhoneLauncherCategory)
 
@@ -93,14 +94,14 @@ class ApkPatcherUnitTest {
         )
 
         assertTrue(result.strippedSplitFlags)
-        assertEquals(2, result.relaxedVrRequirementCount)
+        assertEquals(1, result.relaxedVrRequirementCount)
         assertTrue(result.addedLauncherCategory)
         assertTrue(result.softenedVrOnlyMode)
 
         val after = BinaryXmlPatcher.inspect(result.patchedBytes)
         assertFalse("isSplitRequired should be cleared", after.isSplitRequired)
         assertFalse("com.android.vending.splits.required should be stripped", after.hasSplitsMeta)
-        assertEquals("Strict VR requirements should now be 0", 0, after.strictVrRequirementCount)
+        assertEquals("Strict VR uses-library requirements should now be 0", 0, after.strictVrRequirementCount)
         assertFalse("vr_only should be softened to dual", after.hasVrOnlyModeMeta)
         assertFalse("LAUNCHER category should now exist", after.missingPhoneLauncherCategory)
     }
@@ -205,10 +206,11 @@ class ApkPatcherUnitTest {
     @Test
     fun safeUniversalDefaults_doNotInjectHangingPermissionsOrExtractNativeLibs() {
         val defaultConfig = VrPatchConfig()
+        assertTrue("embedPhoneOpenXrRuntime must default to true (Hybrid Phone + Quest passthrough)", defaultConfig.embedPhoneOpenXrRuntime)
         assertFalse("forceExtractNativeLibs must default to false", defaultConfig.forceExtractNativeLibs)
         assertFalse("swapToKhronosOpenXrLoader must default to false", defaultConfig.swapToKhronosOpenXrLoader)
         assertFalse("bypassUnityXrBootCrash must default to false", defaultConfig.bypassUnityXrBootCrash)
-        assertFalse("injectCameraPermission must default to false", defaultConfig.injectCameraPermission)
+        assertTrue("injectCameraPermission must default to true for Camera2 optical hand tracking", defaultConfig.injectCameraPermission)
 
         val unityInspect = ApkInspectResult(
             sourcePath = "/tmp/game.apk",
@@ -232,16 +234,46 @@ class ApkPatcherUnitTest {
         )
 
         val req = ApkPatcherEngine.createManifestPatchRequest(unityInspect, defaultConfig)
-        assertFalse("Must not inject dangerous CAMERA permission by default", "android.permission.CAMERA" in req.permissions)
-        assertFalse("Must not inject Oculus hand tracking permission in Safe Universal", "com.oculus.permission.HAND_TRACKING" in req.permissions)
+        assertTrue("Should include CAMERA permission for optical dual-hand controller tracking", "android.permission.CAMERA" in req.permissions)
+        assertFalse("Must not inject Oculus 3D hand tracking permission", "com.oculus.permission.HAND_TRACKING" in req.permissions)
+        assertFalse("Must not inject Oculus 3D hand tracking feature", "oculus.software.handtracking" in req.optionalFeatures)
         assertFalse("Must not flip extractNativeLibs by default", req.forceExtractNativeLibs)
-        assertFalse("Must not inject SkipPermissionsDialog by default", req.booleanMetaData.any { it.first == "unityplayer.SkipPermissionsDialog" })
-        assertFalse("Must not inject OpenXR broker queries into non-OpenXR apps", req.injectOpenXrBrokerQueries)
-        // Dual hand tracking metadata must remain active
+        assertTrue("Unity games must include SkipPermissionsDialog when CAMERA is injected so boot never blocks", req.booleanMetaData.any { it.first == "unityplayer.SkipPermissionsDialog" && it.second })
+        assertFalse("Must not inject OpenXR broker queries by default", req.injectOpenXrBrokerQueries)
+        assertFalse("Must not rewrite vr_only to dual", req.softenVrOnlyMode)
+        assertFalse("Must not inject LAUNCHER into non-OpenXR apps", req.ensureLauncherCategory)
+        assertFalse("Must not relax uses-library on non-VR apps", req.relaxVrRequirements)
+        // Hands mapped strictly as 2 controllers (no 3D hand mesh)
         assertTrue(req.booleanMetaData.any { it.first == "openxr.patcher.dual_hand_controllers" && it.second })
         assertTrue(req.booleanMetaData.any { it.first == "openxr.patcher.pinch_is_trigger_click" && it.second })
+        assertTrue(req.booleanMetaData.any { it.first == "openxr.patcher.hand_mesh_disabled" && it.second })
+        assertTrue(req.metaData.any { it.first == "openxr.patcher.hand_input_mode" && it.second == "controllers_only" })
         assertTrue(req.metaData.any { it.first == "openxr.patcher.left_hand_path" && it.second == "/user/hand/left" })
         assertTrue(req.metaData.any { it.first == "openxr.patcher.right_hand_path" && it.second == "/user/hand/right" })
+
+        // Verify Quest OpenXR APK (like Metulas) enables phone LAUNCHER + relaxes Oculus uses-library
+        // while keeping vr_only and headtracking uses-feature intact for Quest!
+        val questOpenXrInspect = unityInspect.copy(hasOpenXrLoader = true, hasExistingVrMeta = true, isUnityGame = false)
+        val questDefaultReq = ApkPatcherEngine.createManifestPatchRequest(questOpenXrInspect, defaultConfig)
+        assertFalse("Default patch on Quest OpenXR APK must NOT soften vr_only -> dual", questDefaultReq.softenVrOnlyMode)
+        assertTrue("Default patch on Quest OpenXR APK should ensure phone LAUNCHER category", questDefaultReq.ensureLauncherCategory)
+        assertFalse("Default patch on Quest OpenXR APK must NOT inject <queries>", questDefaultReq.injectOpenXrBrokerQueries)
+        assertTrue("Default patch on Quest OpenXR APK should relax strict Oculus <uses-library>", questDefaultReq.relaxVrRequirements)
+
+        val questManifestOut = BinaryXmlPatcher.patch(buildMetaQuestSplitBinaryManifest(), questDefaultReq)
+        assertFalse("vr_only must remain untouched", questManifestOut.softenedVrOnlyMode)
+        assertTrue("LAUNCHER should be injected when missing on Quest OpenXR APK", questManifestOut.addedLauncherCategory)
+        assertEquals("Only strict Oculus <uses-library> should be relaxed (not headtracking feature)", 1, questManifestOut.relaxedVrRequirementCount)
+        assertFalse("No <queries> should be injected by default", questManifestOut.addedOpenXrBrokerQueries)
+
+        // Even in HEADSET_NATIVE mode, do NOT inject 3D hand mesh / Oculus handtracking flags
+        val headsetReq = ApkPatcherEngine.createManifestPatchRequest(
+            unityInspect,
+            defaultConfig.copy(compatibilityMode = com.example.model.VrCompatibilityMode.HEADSET_NATIVE),
+        )
+        assertFalse("HEADSET_NATIVE must not inject com.oculus.permission.HAND_TRACKING", "com.oculus.permission.HAND_TRACKING" in headsetReq.permissions)
+        assertFalse("HEADSET_NATIVE must not inject oculus.software.handtracking", "oculus.software.handtracking" in headsetReq.optionalFeatures)
+        assertFalse("HEADSET_NATIVE must not inject com.oculus.handtracking.version", headsetReq.metaData.any { it.first == "com.oculus.handtracking.version" })
     }
 
     @Test
@@ -530,6 +562,178 @@ class ApkPatcherUnitTest {
                     assertFalse("xmltree reported error:\n$treeOut", treeOut.contains("error:", ignoreCase = true))
                 }
             }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun elfSonamePatcher_patchesArm64AndArmv7OpenXrLoadersInPlace() {
+        val sdkRoot = System.getenv("ANDROID_SDK_ROOT")
+        val readelf = sdkRoot?.let {
+            File(it, "ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf")
+        }
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "elf_soname_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            for (abi in listOf("arm64-v8a", "armeabi-v7a", "x86_64")) {
+                val src = File("src/main/assets/phone_openxr_runtime/$abi/libopenxr_loader.so")
+                assertTrue("Bundled hybrid runtime missing for $abi", src.exists())
+                val orig = src.readBytes()
+                if (readelf != null && readelf.exists()) {
+                    val origProc = ProcessBuilder(readelf.absolutePath, "-d", src.absolutePath)
+                        .redirectErrorStream(true).start()
+                    val origOut = origProc.inputStream.bufferedReader().readText()
+                    assertEquals("llvm-readelf failed for $abi:\n$origOut", 0, origProc.waitFor())
+                    assertFalse(
+                        "Hybrid libopenxr_loader.so ($abi) MUST statically link STL (found libc++_shared.so in DT_NEEDED, which crashes apps without libc++_shared.so):\n$origOut",
+                        origOut.contains("libc++_shared.so"),
+                    )
+                }
+                val (patched, didPatch) = ElfSonamePatcher.patchSonameInPlace(
+                    elfBytes = orig,
+                    oldSoname = "libopenxr_loader.so",
+                    newSoname = "libopenxr_orignl.so",
+                )
+                assertTrue("DT_SONAME should be patched for $abi", didPatch)
+                assertEquals("Byte length must remain identical for $abi", orig.size, patched.size)
+                if (readelf != null && readelf.exists()) {
+                    val outFile = File(tempDir, "${abi}_orignl.so").apply { writeBytes(patched) }
+                    val proc = ProcessBuilder(readelf.absolutePath, "-d", outFile.absolutePath)
+                        .redirectErrorStream(true).start()
+                    val out = proc.inputStream.bufferedReader().readText()
+                    assertEquals("llvm-readelf failed for $abi:\n$out", 0, proc.waitFor())
+                    assertTrue("SONAME not updated in $abi:\n$out", out.contains("[libopenxr_orignl.so]"))
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun realMetulasApk_fullStreamingPatchAndVerifyIfPresent() {
+        val metulas = File("/tmp/Metulas.1.apk")
+        if (!metulas.exists()) return
+
+        val hybridArm64 = File("src/main/assets/phone_openxr_runtime/arm64-v8a/libopenxr_loader.so")
+        val bridgeDex = File("src/main/assets/phone_openxr_runtime/xr_bridge.dex")
+        assertTrue("Hybrid arm64 libopenxr_loader.so must exist", hybridArm64.exists())
+        assertTrue("PhoneXrOverlay xr_bridge.dex must exist", bridgeDex.exists())
+
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "metulas_e2e_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val identity = ApkSigner.loadOrCreateIdentity(File(tempDir, "ks"))
+            val outApk = File(tempDir, "metulas_patched.apk")
+
+            ZipFile(metulas).use { zip ->
+                val sources = mutableListOf<ApkSigner.ApkEntrySource>()
+                var origManifestBytes: ByteArray? = null
+                var origLoaderPatched: ByteArray? = null
+                var maxDex = 1
+
+                val en = zip.entries()
+                while (en.hasMoreElements()) {
+                    val e = en.nextElement()
+                    if (e.isDirectory || e.name.endsWith("/")) continue
+                    val upper = e.name.uppercase()
+                    if (upper.startsWith("META-INF/") && (upper.endsWith(".SF") || upper.endsWith(".RSA") || upper.endsWith(".MF"))) continue
+
+                    ApkPatcherEngine.parseDexIndex(e.name)?.let { if (it > maxDex) maxDex = it }
+
+                    if (e.name == "AndroidManifest.xml") {
+                        origManifestBytes = zip.getInputStream(e).use { it.readBytes() }
+                        continue
+                    }
+                    if (e.name == "lib/arm64-v8a/libopenxr_loader.so") {
+                        val raw = zip.getInputStream(e).use { it.readBytes() }
+                        val (patched, ok) = ElfSonamePatcher.patchSonameInPlace(raw, "libopenxr_loader.so", "libopenxr_orignl.so")
+                        assertTrue("Metulas libopenxr_loader.so DT_SONAME patch must succeed", ok)
+                        origLoaderPatched = patched
+                        continue
+                    }
+
+                    val isSo = e.name.endsWith(".so")
+                    val stored = e.method == ZipEntry.STORED || e.name == "resources.arsc" || isSo
+                    sources.add(
+                        ApkSigner.ApkEntrySource.FromZip(
+                            name = e.name,
+                            zipEntry = e,
+                            stored = stored,
+                            alignment = if (isSo) 16384 else 4,
+                            zipFile = zip,
+                        )
+                    )
+                }
+
+                val inspected = BinaryXmlPatcher.inspect(origManifestBytes!!)
+                val inspectResult = ApkInspectResult(
+                    sourcePath = metulas.absolutePath,
+                    fileName = "Metulas.1.apk",
+                    appLabel = "Metulas",
+                    packageName = "com.v40port.shell",
+                    versionName = "44.0-port",
+                    versionCode = 2L,
+                    sizeBytes = metulas.length(),
+                    minSdk = 29,
+                    targetSdk = 32,
+                    nativeAbis = listOf("arm64-v8a"),
+                    detectedEngine = "Native / C++ • Meta/OpenXR",
+                    existingPermissions = inspected.permissions.toList(),
+                    hasOpenXrLoader = true,
+                    hasExistingVrMeta = true,
+                    dexCount = 1,
+                    entryCount = 236,
+                    hasV2SignatureBlock = true,
+                    isUnityGame = false,
+                    extractNativeLibs = inspected.extractNativeLibs,
+                )
+                val req = ApkPatcherEngine.createManifestPatchRequest(inspectResult, VrPatchConfig())
+                val manifestOut = BinaryXmlPatcher.patch(origManifestBytes!!, req)
+                assertEquals("Must NOT relax headtracking uses-feature on Metulas", 0, manifestOut.relaxedVrRequirementCount)
+
+                sources.add(0, ApkSigner.ApkEntrySource.Memory("AndroidManifest.xml", manifestOut.patchedBytes, stored = false))
+                sources.add(ApkSigner.ApkEntrySource.Memory("lib/arm64-v8a/libopenxr_orignl.so", origLoaderPatched!!, stored = true, alignment = 16384))
+                sources.add(ApkSigner.ApkEntrySource.Memory("lib/arm64-v8a/libopenxr_loader.so", hybridArm64.readBytes(), stored = true, alignment = 16384))
+                sources.add(ApkSigner.ApkEntrySource.Memory("classes${maxDex + 1}.dex", bridgeDex.readBytes(), stored = false, alignment = 4))
+                sources.add(ApkSigner.ApkEntrySource.Memory("assets/openxr_patch/vr_profile.json", """{"ok":true}""".toByteArray(), stored = false))
+
+                ApkSigner.buildAlignedAndSignedApkStreaming(zip, sources, outApk, identity)
+            }
+
+            assertTrue(outApk.exists())
+            assertTrue(ApkSigner.hasApkSignatureSchemeV2Block(outApk))
+
+            ZipFile(outApk).use { z ->
+                assertTrue("libopenxr_orignl.so missing", z.getEntry("lib/arm64-v8a/libopenxr_orignl.so")?.method == ZipEntry.STORED)
+                assertTrue("hybrid libopenxr_loader.so missing", z.getEntry("lib/arm64-v8a/libopenxr_loader.so")?.method == ZipEntry.STORED)
+                assertTrue("classes2.dex missing", z.getEntry("classes2.dex") != null)
+                assertTrue("old V44SHELL.SF should be stripped", z.getEntry("META-INF/V44SHELL.SF") == null)
+            }
+
+            val sdkRoot = System.getenv("ANDROID_SDK_ROOT")!!
+            val buildTools = File(sdkRoot, "build-tools/36.0.0")
+            val apksigner = File(buildTools, "apksigner")
+            val zipalign = File(buildTools, "zipalign")
+            val aapt2 = File(buildTools, "aapt2")
+
+            val sigProc = ProcessBuilder(apksigner.absolutePath, "verify", "-v", "--min-sdk-version", "29", outApk.absolutePath)
+                .redirectErrorStream(true).start()
+            val sigOut = sigProc.inputStream.bufferedReader().readText()
+            assertEquals("apksigner verify failed on patched Metulas:\n$sigOut", 0, sigProc.waitFor())
+
+            val alignProc = ProcessBuilder(zipalign.absolutePath, "-c", "-P", "16", "4", outApk.absolutePath)
+                .redirectErrorStream(true).start()
+            val alignOut = alignProc.inputStream.bufferedReader().readText()
+            assertEquals("zipalign -c -P 16 4 failed on patched Metulas:\n$alignOut", 0, alignProc.waitFor())
+
+            val treeProc = ProcessBuilder(aapt2.absolutePath, "dump", "xmltree", "--file", "AndroidManifest.xml", outApk.absolutePath)
+                .redirectErrorStream(true).start()
+            val treeOut = treeProc.inputStream.bufferedReader().readText()
+            assertEquals("aapt2 dump xmltree failed on patched Metulas:\n$treeOut", 0, treeProc.waitFor())
+            val headtrackingIdx = treeOut.indexOf("android.hardware.vr.headtracking")
+            assertTrue("headtracking feature missing", headtrackingIdx >= 0)
+            val headtrackingSlice = treeOut.substring(headtrackingIdx, minOf(treeOut.length, headtrackingIdx + 220))
+            assertTrue("headtracking required MUST stay true for Quest immersive launch:\n$headtrackingSlice", headtrackingSlice.contains("required(0x0101028e)=true"))
         } finally {
             tempDir.deleteRecursively()
         }

@@ -55,6 +55,20 @@ class ApkPatcherEngine(private val context: Context) {
     )
 
     companion object {
+        private val SUPPORTED_PHONE_OPENXR_ABIS = setOf(
+            "arm64-v8a",
+            "armeabi-v7a",
+            "x86_64",
+        )
+
+        private val DEX_INDEX_REGEX = Regex("^classes(\\d*)\\.dex$", RegexOption.IGNORE_CASE)
+
+        internal fun parseDexIndex(entryName: String): Int? {
+            val match = DEX_INDEX_REGEX.matchEntire(entryName) ?: return null
+            val num = match.groupValues[1]
+            return if (num.isEmpty()) 1 else num.toIntOrNull()
+        }
+
         private val CORE_ENGINE_LIBS = setOf(
             "libunity.so",
             "libmain.so",
@@ -172,20 +186,14 @@ class ApkPatcherEngine(private val context: Context) {
             }
 
             if (config.enableHandTracking) {
-                // Only inject dangerous CAMERA or Oculus hand-tracking permissions when explicitly opted in
-                // or targeting a native Quest headset; injecting unexpected dangerous permissions into
-                // standard/Unity apps can stall startup permission checks on the loading screen.
-                if (isHeadsetNative) {
-                    perms.add("com.oculus.permission.HAND_TRACKING")
-                    features.add("oculus.software.handtracking")
-                    meta.add("com.oculus.handtracking.frequency" to config.handTrackingMode.metaValue)
-                    meta.add("com.oculus.handtracking.version" to "V2.0")
-                }
-                if (isHeadsetNative || config.injectCameraPermission) {
+                // Treat hands strictly as standard Left & Right VR controllers (no 3D hand mesh /
+                // Oculus V2 hand-tracking flags that can break or stall apps expecting Touch controllers).
+                if (config.injectCameraPermission) {
                     perms.add("android.permission.CAMERA")
                     features.add("android.hardware.camera")
                 }
-                meta.add("openxr.patcher.hand_frequency" to config.handTrackingMode.metaValue)
+                meta.add("openxr.patcher.hand_input_mode" to "controllers_only")
+                boolMeta.add("openxr.patcher.hand_mesh_disabled" to true)
                 boolMeta.add("openxr.patcher.dual_hand_controllers" to config.dualHandControllers)
                 boolMeta.add("openxr.patcher.pinch_is_trigger_click" to config.pinchToClick)
                 boolMeta.add("openxr.patcher.middle_pinch_grip" to config.middlePinchGrip)
@@ -216,18 +224,20 @@ class ApkPatcherEngine(private val context: Context) {
                 boolMeta.add("unityplayer.SkipPermissionsDialog" to true)
             }
 
+            val isQuestOrOpenXrApp = inspectResult.hasOpenXrLoader || inspectResult.hasExistingVrMeta
+            val relaxQuestLibraries = (config.embedPhoneOpenXrRuntime && isQuestOrOpenXrApp) || config.bypassUnityXrBootCrash
+
             return BinaryXmlPatcher.PatchRequest(
                 permissions = perms,
                 optionalFeatures = features,
                 metaData = meta,
                 booleanMetaData = boolMeta,
                 stripSplitFlags = inspectResult.isSplitBundle,
-                relaxVrRequirements = true,
-                ensureLauncherCategory = !isHeadsetNative,
-                softenVrOnlyMode = !isHeadsetNative,
+                relaxVrRequirements = relaxQuestLibraries,
+                ensureLauncherCategory = inspectResult.hasOpenXrLoader && config.embedPhoneOpenXrRuntime,
+                softenVrOnlyMode = false,
                 forceExtractNativeLibs = config.forceExtractNativeLibs,
-                injectOpenXrBrokerQueries = config.enableOpenXr &&
-                    (inspectResult.hasOpenXrLoader || isHeadsetNative || config.swapToKhronosOpenXrLoader),
+                injectOpenXrBrokerQueries = config.enableOpenXr && config.swapToKhronosOpenXrLoader,
                 minTargetSdkVersion = if (config.bumpLegacyTargetSdkFor32Bit) 24 else null,
             )
         }
@@ -512,13 +522,13 @@ class ApkPatcherEngine(private val context: Context) {
         if (hasQuestExclusiveRuntime) {
             list.add(
                 CompatibilityDiagnostic(
-                    title = "Meta Quest / OpenXR native libraries detected",
-                    detail = "Detected Quest/OpenXR native libraries (${buildList {
-                        if (hasOculusNative) add("Oculus/OVRPlugin")
+                    title = "Hybrid Phone + Quest OpenXR Runtime Ready",
+                    detail = "Detected ${buildList {
                         if (hasOpenXrLoader) add("OpenXR Loader")
+                        if (hasOculusNative) add("Oculus/OVRPlugin")
                         if (hasUnitySubsystems) add("Unity XR Subsystems")
-                    }.joinToString(", ")}). Original native loaders are preserved by default so apps don't hang at boot. If you have Khronos OpenXR Runtime Broker + Monado installed on a phone, enable \"Swap to Khronos OpenXR 1.1 Loader\" in Tracking & Runtime Options.",
-                    severity = WarningSeverity.WARNING,
+                    }.joinToString(", ")}. Preserves native Quest passthrough via libopenxr_orignl.so on headsets, and automatically activates the built-in stereo compositor with 2 Left/Right hand controllers (Pinch = Trigger, no 3D hand mesh) on Android phones.",
+                    severity = WarningSeverity.INFO,
                 )
             )
         } else if (isMetaQuestVr) {
@@ -643,14 +653,19 @@ class ApkPatcherEngine(private val context: Context) {
             val extraSplitZips = splitFiles.map { ZipFile(it).also { z -> openZips.add(z) } }
             val allZips = listOf(baseZip) + extraSplitZips
 
-            // Pass 1: Build complete ABI map across all splits so we can prune broken/orphan ABI folders
+            // Pass 1: Build complete ABI map, OpenXR loader map, and highest sequential DEX index across all splits
             val libsByAbi = linkedMapOf<String, MutableSet<String>>()
             val abisWithExistingOpenXrLoader = linkedSetOf<String>()
+            val abisWithOriginalLoaderBackup = linkedSetOf<String>()
+            var maxDexIndex = 1
             for (z in allZips) {
                 val en = z.entries()
                 while (en.hasMoreElements()) {
                     val name = en.nextElement().name
                     val lower = name.lowercase(Locale.US)
+                    parseDexIndex(name)?.let { idx ->
+                        if (idx > maxDexIndex) maxDexIndex = idx
+                    }
                     if (lower.startsWith("lib/") && lower.endsWith(".so")) {
                         val parts = name.split("/")
                         if (parts.size >= 3) {
@@ -659,6 +674,8 @@ class ApkPatcherEngine(private val context: Context) {
                             libsByAbi.getOrPut(abi) { linkedSetOf() }.add(soName)
                             if (soName == "libopenxr_loader.so") {
                                 abisWithExistingOpenXrLoader.add(abi)
+                            } else if (soName == "libopenxr_orignl.so") {
+                                abisWithOriginalLoaderBackup.add(abi)
                             }
                         }
                     }
@@ -675,10 +692,14 @@ class ApkPatcherEngine(private val context: Context) {
 
             val isSafeUniversal = config.compatibilityMode == VrCompatibilityMode.SAFE_UNIVERSAL
             val applyUnityPhoneBootFix = isSafeUniversal && config.bypassUnityXrBootCrash && inspectResult.isUnityGame
-            // Only swap libopenxr_loader.so in ABIs that ALREADY shipped an OpenXR loader AND when opt-in swap is enabled.
-            // Never inject libopenxr_loader.so into non-OpenXR apps (which can trigger hanging OpenXR probe loops at boot).
+            // Only swap/wrap libopenxr_loader.so in ABIs that ALREADY shipped an OpenXR loader.
+            // Never inject libopenxr_loader.so into non-OpenXR apps.
             val shouldSwapKhronosLoader = config.enableOpenXr &&
                 config.swapToKhronosOpenXrLoader &&
+                abisWithExistingOpenXrLoader.isNotEmpty()
+            val shouldEmbedPhoneOpenXr = config.enableOpenXr &&
+                config.embedPhoneOpenXrRuntime &&
+                !shouldSwapKhronosLoader &&
                 abisWithExistingOpenXrLoader.isNotEmpty()
             val khronosLoaderAbisToInject = if (shouldSwapKhronosLoader) {
                 allowedAbis.filter {
@@ -687,6 +708,14 @@ class ApkPatcherEngine(private val context: Context) {
             } else {
                 emptySet()
             }
+            val phoneOpenXrAbisToInject = if (shouldEmbedPhoneOpenXr) {
+                allowedAbis.filter {
+                    it in abisWithExistingOpenXrLoader && it in SUPPORTED_PHONE_OPENXR_ABIS
+                }.toSet()
+            } else {
+                emptySet()
+            }
+            val preservedOrigLoaders = linkedMapOf<String, ByteArray>()
             var replacedExistingLoaderCount = 0
             // Always store native .so uncompressed + 16KB aligned (works with both extractNativeLibs=true and false!)
             val forceStoreNativeLibs = true
@@ -717,7 +746,25 @@ class ApkPatcherEngine(private val context: Context) {
                         if (parts.size >= 3 && parts[1] !in allowedAbis) {
                             continue
                         }
-                        // Replace Meta's vendor-locked libopenxr_loader.so with official Khronos 1.1 loader
+                        // Preserve original loader as libopenxr_orignl.so (with patched DT_SONAME) when embedding Hybrid Phone OpenXR Runtime
+                        if (parts.size >= 3 &&
+                            parts[1] in phoneOpenXrAbisToInject &&
+                            parts.last().equals("libopenxr_loader.so", ignoreCase = true)
+                        ) {
+                            val abi = parts[1]
+                            if (abi !in abisWithOriginalLoaderBackup && abi !in preservedOrigLoaders) {
+                                val origBytes = zip.getInputStream(e).use { it.readBytes() }
+                                val (sonamePatched, _) = ElfSonamePatcher.patchSonameInPlace(
+                                    elfBytes = origBytes,
+                                    oldSoname = "libopenxr_loader.so",
+                                    newSoname = "libopenxr_orignl.so",
+                                )
+                                preservedOrigLoaders[abi] = sonamePatched
+                            }
+                            replacedExistingLoaderCount++
+                            continue
+                        }
+                        // Replace Meta's vendor-locked libopenxr_loader.so with official Khronos 1.1 loader (opt-in Monado mode)
                         if (parts.size >= 3 &&
                             parts[1] in khronosLoaderAbisToInject &&
                             parts.last().equals("libopenxr_loader.so", ignoreCase = true)
@@ -879,7 +926,80 @@ class ApkPatcherEngine(private val context: Context) {
                 injectedAssetPaths.add(runtimeAsset)
             }
 
-            // Inject official Khronos OpenXR 1.1 libopenxr_loader.so strictly for the APK's resolved ABIs
+            // Inject Built-In Hybrid Phone OpenXR Runtime (native passthrough on Quest/Monado + phone stereo compositor)
+            val injectedHybridAbis = mutableListOf<String>()
+            var injectedBridgeDexName: String? = null
+            for (abi in phoneOpenXrAbisToInject) {
+                val hybridBytes = runCatching {
+                    context.assets.open("phone_openxr_runtime/$abi/libopenxr_loader.so").use { it.readBytes() }
+                }.getOrNull()
+                if (hybridBytes != null && hybridBytes.isNotEmpty()) {
+                    preservedOrigLoaders[abi]?.let { origBackupBytes ->
+                        val backupPath = "lib/$abi/libopenxr_orignl.so"
+                        if (seenNames.add(backupPath)) {
+                            entrySources.add(
+                                ApkSigner.ApkEntrySource.Memory(
+                                    name = backupPath,
+                                    bytes = origBackupBytes,
+                                    stored = true,
+                                    alignment = 16384,
+                                )
+                            )
+                            injectedAssetPaths.add("$backupPath (preserved native loader)")
+                        }
+                    }
+                    val targetEntryPath = "lib/$abi/libopenxr_loader.so"
+                    entrySources.add(
+                        ApkSigner.ApkEntrySource.Memory(
+                            name = targetEntryPath,
+                            bytes = hybridBytes,
+                            stored = true,
+                            alignment = 16384,
+                        )
+                    )
+                    injectedHybridAbis.add(abi)
+                    injectedAssetPaths.add("$targetEntryPath (Hybrid Quest+Phone OpenXR)")
+                } else {
+                    // Fallback: restore original untouched if hybrid asset missing for this ABI
+                    preservedOrigLoaders[abi]?.let { origBytes ->
+                        val (restored, _) = ElfSonamePatcher.patchSonameInPlace(
+                            elfBytes = origBytes,
+                            oldSoname = "libopenxr_orignl.so",
+                            newSoname = "libopenxr_loader.so",
+                        )
+                        entrySources.add(
+                            ApkSigner.ApkEntrySource.Memory(
+                                name = "lib/$abi/libopenxr_loader.so",
+                                bytes = restored,
+                                stored = true,
+                                alignment = 16384,
+                            )
+                        )
+                    }
+                }
+            }
+            if (injectedHybridAbis.isNotEmpty() && abisWithOriginalLoaderBackup.isEmpty()) {
+                val bridgeDexBytes = runCatching {
+                    context.assets.open("phone_openxr_runtime/xr_bridge.dex").use { it.readBytes() }
+                }.getOrNull()
+                if (bridgeDexBytes != null && bridgeDexBytes.isNotEmpty()) {
+                    val nextDexName = "classes${maxDexIndex + 1}.dex"
+                    if (seenNames.add(nextDexName)) {
+                        entrySources.add(
+                            ApkSigner.ApkEntrySource.Memory(
+                                name = nextDexName,
+                                bytes = bridgeDexBytes,
+                                stored = false,
+                                alignment = 4,
+                            )
+                        )
+                        injectedBridgeDexName = nextDexName
+                        injectedAssetPaths.add("$nextDexName (PhoneXrOverlay bridge)")
+                    }
+                }
+            }
+
+            // Inject official Khronos OpenXR 1.1 libopenxr_loader.so strictly when opt-in Monado swap is enabled
             val injectedLoaderAbis = mutableListOf<String>()
             for (abi in khronosLoaderAbisToInject) {
                 val loaderBytes = runCatching {
@@ -904,6 +1024,12 @@ class ApkPatcherEngine(private val context: Context) {
             }
 
             val unityNotes = buildList {
+                if (injectedHybridAbis.isNotEmpty()) {
+                    add("Hybrid Phone+Quest OpenXR (${injectedHybridAbis.joinToString("+")})")
+                }
+                if (injectedBridgeDexName != null) {
+                    add(injectedBridgeDexName)
+                }
                 if (injectedLoaderAbis.isNotEmpty()) {
                     val verb = if (replacedExistingLoaderCount > 0) "swapped" else "injected"
                     add("$verb Khronos OpenXR loader (${injectedLoaderAbis.joinToString("+")})")
@@ -1029,15 +1155,19 @@ class ApkPatcherEngine(private val context: Context) {
             })
             put("handTracking", JSONObject().apply {
                 put("enabled", config.enableHandTracking)
+                put("mode", "controllers_only")
+                put("render3dHandMesh", false)
                 put("dualControllerEmulation", config.dualHandControllers)
                 put("separateLeftAndRightHands", config.dualHandControllers)
-                put("frequency", config.handTrackingMode.metaValue)
                 put("pinchIsTriggerClick", config.pinchToClick)
                 put("pinchTriggerThreshold", config.pinchTriggerThreshold.toDouble())
                 put("middlePinchGrip", config.middlePinchGrip)
-                put("extensions", org.json.JSONArray(listOf("XR_EXT_hand_tracking", "XR_EXT_hand_interaction")))
+                put("interactionProfiles", org.json.JSONArray(listOf(
+                    "/interaction_profiles/oculus/touch_controller",
+                    "/interaction_profiles/khr/simple_controller",
+                )))
                 put("leftController", JSONObject().apply {
-                    put("hand", "XR_HAND_LEFT_EXT")
+                    put("controllerId", "LEFT_TOUCH_CONTROLLER")
                     put("handedness", "LEFT")
                     put("subactionPath", "/user/hand/left")
                     put("pinchTriggerAction", "/user/hand/left/input/trigger/value")
@@ -1045,7 +1175,7 @@ class ApkPatcherEngine(private val context: Context) {
                     put("gripAction", "/user/hand/left/input/squeeze/value")
                 })
                 put("rightController", JSONObject().apply {
-                    put("hand", "XR_HAND_RIGHT_EXT")
+                    put("controllerId", "RIGHT_TOUCH_CONTROLLER")
                     put("handedness", "RIGHT")
                     put("subactionPath", "/user/hand/right")
                     put("pinchTriggerAction", "/user/hand/right/input/trigger/value")
@@ -1074,18 +1204,17 @@ class ApkPatcherEngine(private val context: Context) {
     }
 
     private fun buildDualHandControllerBindingsJson(config: VrPatchConfig): String {
-        fun handControllerObj(side: String, xrHand: String): JSONObject {
+        fun handControllerObj(side: String): JSONObject {
             val base = "/user/hand/$side"
             return JSONObject().apply {
                 put("handedness", side.uppercase(Locale.US))
-                put("xrHand", xrHand)
+                put("controllerType", "oculus_touch_controller")
+                put("render3dHandMesh", false)
                 put("subactionPath", base)
                 put("emulateTouchController", config.dualHandControllers)
                 put("poses", JSONObject().apply {
                     put("aim", "$base/input/aim/pose")
                     put("grip", "$base/input/grip/pose")
-                    put("pinch", "$base/input/pinch_ext/pose")
-                    put("poke", "$base/input/poke_ext/pose")
                 })
                 put("bindings", JSONObject().apply {
                     put("index_thumb_pinch_to_trigger_value", if (config.pinchToClick) "$base/input/trigger/value" else "")
@@ -1097,17 +1226,17 @@ class ApkPatcherEngine(private val context: Context) {
         }
 
         val root = JSONObject().apply {
-            put("schema", "xr_patcher.dual_hand_controllers.v1")
+            put("schema", "xr_patcher.dual_hand_controllers.v2")
+            put("mode", "controllers_only")
+            put("render3dHandMesh", false)
             put("controllerCount", if (config.dualHandControllers) 2 else 1)
-            put("handednessClassifier", "anatomical_thumb_chirality_and_wrist_roll")
             put("interactionProfiles", org.json.JSONArray(listOf(
-                "/interaction_profiles/ext/hand_interaction_ext",
                 "/interaction_profiles/oculus/touch_controller",
                 "/interaction_profiles/khr/simple_controller",
             )))
             put("controllers", org.json.JSONArray().apply {
-                put(handControllerObj("left", "XR_HAND_LEFT_EXT"))
-                put(handControllerObj("right", "XR_HAND_RIGHT_EXT"))
+                put(handControllerObj("left"))
+                put(handControllerObj("right"))
             })
         }
         return root.toString(2)
@@ -1120,9 +1249,10 @@ class ApkPatcherEngine(private val context: Context) {
                 put("name", "XR_APILAYER_XRPATCHER_mobile_vr_bridge")
                 put("api_version", "1.0")
                 put("implementation_version", "2")
-                put("description", "Universal OpenXR sensor, dual Left/Right hand controllers (pinch=trigger) & curved SBS stereo layer")
+                put("description", "Universal OpenXR sensor, 2 Left/Right VR controllers (hands mapped as controllers, pinch=trigger) & curved SBS stereo layer")
                 put("compatibility_mode", config.compatibilityMode.name)
-                put("enable_hand_tracking", config.enableHandTracking)
+                put("hand_input_mode", "controllers_only")
+                put("render_3d_hand_mesh", false)
                 put("dual_hand_controllers", config.dualHandControllers)
                 put("pinch_is_trigger_click", config.pinchToClick)
                 put("enable_gyro_fusion", config.enableGyroscope)

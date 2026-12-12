@@ -11,11 +11,9 @@ import com.example.model.AppTab
 import com.example.model.PatchStepLog
 import com.example.model.PatchedApkRecord
 import com.example.model.PermissionReadiness
-import com.example.model.SensorTelemetry
 import com.example.model.StepStatus
 import com.example.model.VrPatchConfig
 import com.example.patcher.ApkPatcherEngine
-import com.example.system.GyroSensorController
 import com.example.system.PermissionAndInstallManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,16 +30,15 @@ data class XrPatcherUiState(
     val config: VrPatchConfig = VrPatchConfig(),
     val importedApk: ApkInspectResult? = null,
     val isImporting: Boolean = false,
+    val importProgressText: String? = null,
     val isPatching: Boolean = false,
     val patchSteps: List<PatchStepLog> = emptyList(),
     val latestPatchedRecord: PatchedApkRecord? = null,
     val records: List<PatchedApkRecord> = emptyList(),
     val readiness: PermissionReadiness = PermissionReadiness(),
-    val sensorTelemetry: SensorTelemetry = SensorTelemetry(),
     val inspectedDiffRecord: PatchedApkRecord? = null,
     val pendingInstallRecord: PatchedApkRecord? = null,
     val showUnknownSourcesPrompt: Boolean = false,
-    val isImmersiveVrMode: Boolean = false,
     val isDarkTheme: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
@@ -52,7 +49,6 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
     private val appContext = application.applicationContext
     private val engine = ApkPatcherEngine(appContext)
     private val repository = PatchedApkRepository(appContext)
-    private val gyroController = GyroSensorController(appContext)
 
     private val _uiState = MutableStateFlow(XrPatcherUiState())
     val uiState: StateFlow<XrPatcherUiState> = _uiState.asStateFlow()
@@ -68,11 +64,6 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
             val loaded = repository.loadRecords()
             _uiState.update { it.copy(records = loaded) }
         }
-        viewModelScope.launch {
-            gyroController.telemetry.collect { telemetry ->
-                _uiState.update { it.copy(sensorTelemetry = telemetry) }
-            }
-        }
     }
 
     fun toggleTheme() {
@@ -81,27 +72,7 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun selectTab(tab: AppTab) {
         _uiState.update { it.copy(selectedTab = tab) }
-        if (tab == AppTab.VR_PREVIEW) {
-            gyroController.start()
-        } else if (!_uiState.value.isImmersiveVrMode) {
-            gyroController.stop()
-        }
     }
-
-    fun setImmersiveVrMode(enabled: Boolean) {
-        _uiState.update { it.copy(isImmersiveVrMode = enabled) }
-        if (enabled) {
-            gyroController.start()
-        } else if (_uiState.value.selectedTab != AppTab.VR_PREVIEW) {
-            gyroController.stop()
-        }
-    }
-
-    fun startSensors() = gyroController.start()
-
-    fun stopSensors() = gyroController.stop()
-
-    fun recenterSensors() = gyroController.recenter()
 
     fun refreshPermissions() {
         val readiness = PermissionAndInstallManager.checkReadiness(appContext)
@@ -160,6 +131,7 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     isImporting = true,
+                    importProgressText = "Reading selected APK...",
                     errorMessage = null,
                     statusMessage = null,
                     patchSteps = emptyList(),
@@ -167,11 +139,17 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
             try {
-                val (localFile, displayName) = copyUriToWorkspace(uri)
+                val (localFile, displayName) = copyUriToWorkspace(uri) { progressText ->
+                    _uiState.update { it.copy(importProgressText = progressText) }
+                }
+                _uiState.update {
+                    it.copy(importProgressText = "Inspecting $displayName manifest & native libraries...")
+                }
                 val inspected = engine.inspectApk(localFile, displayName)
                 _uiState.update {
                     it.copy(
                         isImporting = false,
+                        importProgressText = null,
                         importedApk = inspected,
                         statusMessage = "Loaded ${inspected.appLabel} (${inspected.packageName})",
                     )
@@ -182,6 +160,7 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update {
                     it.copy(
                         isImporting = false,
+                        importProgressText = null,
                         errorMessage = "Could not import APK: ${t.message ?: t.javaClass.simpleName}",
                     )
                 }
@@ -318,17 +297,30 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
     }
 
-    private suspend fun copyUriToWorkspace(uri: Uri): Pair<File, String> = withContext(Dispatchers.IO) {
+    private suspend fun copyUriToWorkspace(
+        uri: Uri,
+        onProgress: (String) -> Unit,
+    ): Pair<File, String> = withContext(Dispatchers.IO) {
         var displayName = "imported_app.apk"
-        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (nameIdx >= 0) {
-                        cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
-                    }
+        var totalSizeBytes = -1L
+        appContext.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0) {
+                    cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                }
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    totalSizeBytes = cursor.getLong(sizeIdx)
                 }
             }
+        }
 
         val importDir = File(appContext.filesDir, "imports").apply { mkdirs() }
         importDir.listFiles()?.forEach { it.delete() }
@@ -341,17 +333,32 @@ class XrPatcherViewModel(application: Application) : AndroidViewModel(applicatio
             lower.endsWith(".zip")
         val destFile = File(importDir, if (hasArchiveExt) sanitized else "$sanitized.apk")
 
+        onProgress("Importing $displayName...")
         appContext.contentResolver.openInputStream(uri)?.use { input ->
-            destFile.outputStream().buffered(64 * 1024).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
+            destFile.outputStream().buffered(256 * 1024).use { output ->
+                val buffer = ByteArray(256 * 1024)
+                var copied = 0L
+                var lastReportBytes = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    output.write(buffer, 0, read)
+                    copied += read
+                    if (copied - lastReportBytes >= 4L * 1024L * 1024L) {
+                        lastReportBytes = copied
+                        val copiedMb = copied / (1024.0 * 1024.0)
+                        val progressText = if (totalSizeBytes > 0L) {
+                            val totalMb = totalSizeBytes / (1024.0 * 1024.0)
+                            String.format(java.util.Locale.US, "Importing %s (%.0f / %.0f MB)...", displayName, copiedMb, totalMb)
+                        } else {
+                            String.format(java.util.Locale.US, "Importing %s (%.0f MB)...", displayName, copiedMb)
+                        }
+                        onProgress(progressText)
+                    }
+                }
             }
         } ?: error("Unable to read selected file.")
 
         destFile to displayName
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        gyroController.stop()
     }
 }

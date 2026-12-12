@@ -474,10 +474,13 @@ object BinaryXmlPatcher {
                 }
             }
 
-            // 2. Relax strict android:required="true" -> "false" on VR/Quest features & libraries
+            // 2. Relax strict android:required="true" -> "false" on VR/Quest <uses-library> entries only.
+            // Never flip <uses-feature android:name="android.hardware.vr.headtracking" android:required="true"/>
+            // to false: Android sideloading already allows required <uses-feature> on phones, while Meta Quest
+            // Horizon OS requires headtracking required="true" to launch in immersive VR instead of hanging in 2D.
             if (request.relaxVrRequirements &&
                 chunk.type == RES_XML_START_ELEMENT_TYPE &&
-                (chunk.tagName == "uses-feature" || chunk.tagName == "uses-library") &&
+                chunk.tagName == "uses-library" &&
                 chunk.requiredTrueAttrOffset >= 0 &&
                 isStrictVrRequirementName(chunk.attrs["name"].orEmpty())
             ) {
@@ -714,9 +717,6 @@ object BinaryXmlPatcher {
                         "uses-permission", "uses-permission-sdk-23" -> permissions.add(nameVal)
                         "uses-feature" -> {
                             features.add(nameVal)
-                            if (chunk.requiredTrueAttrOffset >= 0 && isStrictVrRequirementName(nameVal)) {
-                                strictVrRequirementCount++
-                            }
                         }
                         "uses-library" -> {
                             if (chunk.requiredTrueAttrOffset >= 0 && isStrictVrRequirementName(nameVal)) {

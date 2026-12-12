@@ -30,6 +30,7 @@ class PatchedApkRepository(private val context: Context) {
 
     private object PrefKeys {
         val ENABLE_OPENXR = booleanPreferencesKey("enable_openxr")
+        val EMBED_PHONE_OPENXR_RUNTIME = booleanPreferencesKey("embed_phone_openxr_runtime_v3")
         val SWAP_KHRONOS_LOADER = booleanPreferencesKey("swap_khronos_openxr_loader_v2")
         val COMPAT_MODE = stringPreferencesKey("compat_mode")
         val ABI_MODE = stringPreferencesKey("abi_mode")
@@ -37,7 +38,7 @@ class PatchedApkRepository(private val context: Context) {
         val BUMP_LEGACY_TARGET_SDK = booleanPreferencesKey("bump_legacy_target_sdk_32bit")
         val BYPASS_UNITY_XR_BOOT = booleanPreferencesKey("bypass_unity_xr_boot_v2")
         val ENABLE_HANDS = booleanPreferencesKey("enable_hands")
-        val INJECT_CAMERA_PERM = booleanPreferencesKey("inject_camera_perm_v2")
+        val INJECT_CAMERA_PERM = booleanPreferencesKey("inject_camera_perm_v3")
         val DUAL_HAND_CONTROLLERS = booleanPreferencesKey("dual_hand_controllers")
         val HAND_MODE = stringPreferencesKey("hand_mode")
         val PINCH_CLICK = booleanPreferencesKey("pinch_click")
@@ -60,6 +61,7 @@ class PatchedApkRepository(private val context: Context) {
     val configFlow: Flow<VrPatchConfig> = context.xrPrefsDataStore.data.map { p ->
         VrPatchConfig(
             enableOpenXr = p[PrefKeys.ENABLE_OPENXR] ?: true,
+            embedPhoneOpenXrRuntime = p[PrefKeys.EMBED_PHONE_OPENXR_RUNTIME] ?: true,
             swapToKhronosOpenXrLoader = p[PrefKeys.SWAP_KHRONOS_LOADER] ?: false,
             compatibilityMode = p[PrefKeys.COMPAT_MODE]?.let { name ->
                 VrCompatibilityMode.entries.find { it.name == name }
@@ -71,7 +73,7 @@ class PatchedApkRepository(private val context: Context) {
             bumpLegacyTargetSdkFor32Bit = p[PrefKeys.BUMP_LEGACY_TARGET_SDK] ?: true,
             bypassUnityXrBootCrash = p[PrefKeys.BYPASS_UNITY_XR_BOOT] ?: false,
             enableHandTracking = p[PrefKeys.ENABLE_HANDS] ?: true,
-            injectCameraPermission = p[PrefKeys.INJECT_CAMERA_PERM] ?: false,
+            injectCameraPermission = p[PrefKeys.INJECT_CAMERA_PERM] ?: true,
             dualHandControllers = p[PrefKeys.DUAL_HAND_CONTROLLERS] ?: true,
             handTrackingMode = p[PrefKeys.HAND_MODE]?.let { name ->
                 HandTrackingMode.entries.find { it.name == name }
@@ -99,6 +101,7 @@ class PatchedApkRepository(private val context: Context) {
     suspend fun saveConfig(config: VrPatchConfig) {
         context.xrPrefsDataStore.edit { p ->
             p[PrefKeys.ENABLE_OPENXR] = config.enableOpenXr
+            p[PrefKeys.EMBED_PHONE_OPENXR_RUNTIME] = config.embedPhoneOpenXrRuntime
             p[PrefKeys.SWAP_KHRONOS_LOADER] = config.swapToKhronosOpenXrLoader
             p[PrefKeys.COMPAT_MODE] = config.compatibilityMode.name
             p[PrefKeys.ABI_MODE] = config.abiMode.name
