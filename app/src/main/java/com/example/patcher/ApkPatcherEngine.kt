@@ -411,6 +411,7 @@ class ApkPatcherEngine(private val context: Context) {
             hasQuestExclusiveRuntime = hasQuestExclusiveRuntime,
             hasOpenXrLoader = hasOpenXrLoader,
             hasOculusNative = hasOculusNative,
+            hasOculusPlatformSdk = hasOculusPlatformSdk,
             hasUnitySubsystems = hasUnitySubsystems,
             prepared = prepared,
             missingNativeSplits = missingNativeSplits,
@@ -466,6 +467,7 @@ class ApkPatcherEngine(private val context: Context) {
         hasQuestExclusiveRuntime: Boolean,
         hasOpenXrLoader: Boolean,
         hasOculusNative: Boolean,
+        hasOculusPlatformSdk: Boolean,
         hasUnitySubsystems: Boolean,
         prepared: SplitApkMerger.ExtractedBundle,
         missingNativeSplits: Boolean,
@@ -477,6 +479,25 @@ class ApkPatcherEngine(private val context: Context) {
         axmlInfo: BinaryXmlPatcher.InspectInfo?,
     ): List<CompatibilityDiagnostic> {
         val list = mutableListOf<CompatibilityDiagnostic>()
+
+        if (hasOculusNative && !hasOpenXrLoader) {
+            list.add(
+                CompatibilityDiagnostic(
+                    title = "Uses Meta's older OVRPlugin (no OpenXR loader)",
+                    detail = "This game talks to Meta's OVRPlugin directly instead of OpenXR, so the built-in phone VR runtime cannot be attached. The manifest is still relaxed so it installs and launches, but headset rendering, tracking and hands will not work. Newer builds of the same game that use the OpenXR loader patch much better.",
+                    severity = WarningSeverity.WARNING,
+                )
+            )
+        }
+        if (hasOculusPlatformSdk) {
+            list.add(
+                CompatibilityDiagnostic(
+                    title = "Meta Platform SDK (account / ownership check)",
+                    detail = "This game uses the Meta Platform SDK, which checks a Meta account and app ownership on start. Those checks cannot be bypassed by patching, so online games (e.g. Gorilla Tag style multiplayer) may sit on a loading or login screen or close themselves even though VR rendering works.",
+                    severity = WarningSeverity.WARNING,
+                )
+            )
+        }
 
         if (prepared.isSplitBundle) {
             list.add(
