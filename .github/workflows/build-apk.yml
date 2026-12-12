@@ -38,7 +38,7 @@ jobs:
             git clone --depth 1 https://github.com/KhronosGroup/OpenXR-SDK.git sdk
             echo "OPENXR_INCLUDE=$PWD/sdk/include" >> "$GITHUB_ENV"
           else
-            echo "OPENXR_INCLUDE=$(dirname "$(dirname "$HDR")")" >> "$GITHUB_ENV"
+            echo "OPENXR_INCLUDE=$(realpath "$(dirname "$(dirname "$HDR")")")" >> "$GITHUB_ENV"
           fi
 
       - name: Rebuild runtime (dex + native .so) and assemble APK
