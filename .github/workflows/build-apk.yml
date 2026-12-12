@@ -63,5 +63,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app-debug.apk "$RUNNER_TEMP/app-debug.apk"
-          gh release upload VrPatcherRelease "$RUNNER_TEMP/app-debug.apk" --clobber --repo "$GITHUB_REPOSITORY"
+          cp app-debug.apk "$RUNNER_TEMP/xr-patcher.apk"
+          gh release upload VrPatcherRelease "$RUNNER_TEMP/xr-patcher.apk" --clobber --repo "$GITHUB_REPOSITORY"
