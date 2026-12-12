@@ -99,10 +99,9 @@ class ApkPatcherEngine(private val context: Context) {
                     }
                 }
                 AbiCompatibilityMode.AUTO_ALL_ARM -> {
-                    val armComplete = completeAbis.filter {
-                        it == "arm64-v8a" || it == "armeabi-v7a" || it == "armeabi"
-                    }.toSet()
-                    if (armComplete.isNotEmpty()) armComplete else completeAbis
+                    // Keep every complete ABI (arm64-v8a, armeabi-v7a, x86_64, etc.) and only
+                    // prune broken/partial ABI folders that lack the core engine .so libraries.
+                    completeAbis
                 }
             }
         }
@@ -143,6 +142,94 @@ class ApkPatcherEngine(private val context: Context) {
                 lower.contains("meta") ||
                 lower.contains("vr") ||
                 lower.contains("xr")
+        }
+
+        internal fun createManifestPatchRequest(
+            inspectResult: ApkInspectResult,
+            config: VrPatchConfig,
+        ): BinaryXmlPatcher.PatchRequest {
+            val perms = mutableListOf<String>()
+            val features = mutableListOf<String>()
+            val meta = mutableListOf<Pair<String, String>>()
+            val boolMeta = mutableListOf<Pair<String, Boolean>>()
+
+            val isHeadsetNative = config.compatibilityMode == VrCompatibilityMode.HEADSET_NATIVE
+
+            if (config.enableOpenXr) {
+                perms.add("org.khronos.openxr.permission.OPENXR")
+                features.add("android.hardware.vr.headtracking")
+                boolMeta.add("openxr.patcher.enabled" to true)
+                meta.add("openxr.patcher.compat_mode" to config.compatibilityMode.name.lowercase(Locale.US))
+
+                if (isHeadsetNative) {
+                    perms.add("org.khronos.openxr.permission.OPENXR_SYSTEM")
+                    meta.add("com.oculus.supportedDevices" to "all")
+                    boolMeta.add("com.oculus.vr.focusaware" to true)
+                    if (config.forceVrOnlyMode) {
+                        meta.add("com.samsung.android.vr.application.mode" to "vr_only")
+                    }
+                }
+            }
+
+            if (config.enableHandTracking) {
+                // Only inject dangerous CAMERA or Oculus hand-tracking permissions when explicitly opted in
+                // or targeting a native Quest headset; injecting unexpected dangerous permissions into
+                // standard/Unity apps can stall startup permission checks on the loading screen.
+                if (isHeadsetNative) {
+                    perms.add("com.oculus.permission.HAND_TRACKING")
+                    features.add("oculus.software.handtracking")
+                    meta.add("com.oculus.handtracking.frequency" to config.handTrackingMode.metaValue)
+                    meta.add("com.oculus.handtracking.version" to "V2.0")
+                }
+                if (isHeadsetNative || config.injectCameraPermission) {
+                    perms.add("android.permission.CAMERA")
+                    features.add("android.hardware.camera")
+                }
+                meta.add("openxr.patcher.hand_frequency" to config.handTrackingMode.metaValue)
+                boolMeta.add("openxr.patcher.dual_hand_controllers" to config.dualHandControllers)
+                boolMeta.add("openxr.patcher.pinch_is_trigger_click" to config.pinchToClick)
+                boolMeta.add("openxr.patcher.middle_pinch_grip" to config.middlePinchGrip)
+                meta.add("openxr.patcher.pinch_threshold" to String.format(Locale.US, "%.2f", config.pinchTriggerThreshold))
+                meta.add("openxr.patcher.left_hand_path" to "/user/hand/left")
+                meta.add("openxr.patcher.right_hand_path" to "/user/hand/right")
+            }
+
+            if (config.enableGyroscope) {
+                perms.add("android.permission.HIGH_SAMPLING_RATE_SENSORS")
+                features.add("android.hardware.sensor.gyroscope")
+                features.add("android.hardware.sensor.accelerometer")
+                meta.add("openxr.patcher.gyro_mode" to config.gyroDofMode.code)
+                meta.add("openxr.patcher.gyro_sensitivity" to String.format(Locale.US, "%.2f", config.gyroSensitivity))
+                boolMeta.add("openxr.patcher.drift_correction" to config.driftCorrection)
+            }
+
+            if (config.enableSplitScreen) {
+                meta.add("openxr.patcher.stereo_mode" to "side_by_side_curved")
+                meta.add("openxr.patcher.curvature_k1" to String.format(Locale.US, "%.3f", config.curvatureK1))
+                meta.add("openxr.patcher.curvature_k2" to String.format(Locale.US, "%.3f", config.curvatureK2))
+                meta.add("openxr.patcher.ipd_mm" to String.format(Locale.US, "%.1f", config.ipdMm))
+                meta.add("openxr.patcher.fov_deg" to String.format(Locale.US, "%.0f", config.fovDegrees))
+                boolMeta.add("openxr.patcher.chromatic_fix" to config.chromaticAberrationFix)
+            }
+
+            if (inspectResult.isUnityGame && (config.bypassUnityXrBootCrash || config.injectCameraPermission)) {
+                boolMeta.add("unityplayer.SkipPermissionsDialog" to true)
+            }
+
+            return BinaryXmlPatcher.PatchRequest(
+                permissions = perms,
+                optionalFeatures = features,
+                metaData = meta,
+                booleanMetaData = boolMeta,
+                stripSplitFlags = inspectResult.isSplitBundle,
+                relaxVrRequirements = true,
+                ensureLauncherCategory = !isHeadsetNative,
+                softenVrOnlyMode = !isHeadsetNative,
+                forceExtractNativeLibs = config.forceExtractNativeLibs,
+                injectOpenXrBrokerQueries = config.enableOpenXr &&
+                    (inspectResult.hasOpenXrLoader || isHeadsetNative || config.swapToKhronosOpenXrLoader),
+                minTargetSdkVersion = if (config.bumpLegacyTargetSdkFor32Bit) 24 else null,
+            )
         }
     }
 
@@ -425,12 +512,12 @@ class ApkPatcherEngine(private val context: Context) {
         if (hasQuestExclusiveRuntime) {
             list.add(
                 CompatibilityDiagnostic(
-                    title = "Meta Quest OpenXR compositor bridge enabled",
+                    title = "Meta Quest / OpenXR native libraries detected",
                     detail = "Detected Quest/OpenXR native libraries (${buildList {
                         if (hasOculusNative) add("Oculus/OVRPlugin")
                         if (hasOpenXrLoader) add("OpenXR Loader")
                         if (hasUnitySubsystems) add("Unity XR Subsystems")
-                    }.joinToString(", ")}). XR Patcher swaps Meta's Horizon-OS-locked libopenxr_loader.so for the official Khronos OpenXR 1.1 loader and injects Android 11+ Runtime Broker <queries>. Install the Khronos OpenXR Runtime Broker + Monado Android phone compositor (in Library) to route stereo frames & gyro on a phone. Note: games requiring Meta's closed Oculus Platform entitlement servers (com.oculus.ocms) may still require a Quest.",
+                    }.joinToString(", ")}). Original native loaders are preserved by default so apps don't hang at boot. If you have Khronos OpenXR Runtime Broker + Monado installed on a phone, enable \"Swap to Khronos OpenXR 1.1 Loader\" in Tracking & Runtime Options.",
                     severity = WarningSeverity.WARNING,
                 )
             )
@@ -449,9 +536,9 @@ class ApkPatcherEngine(private val context: Context) {
                 CompatibilityDiagnostic(
                     title = "Meta Quest / OpenXR manifest detected",
                     detail = if (fixes.isNotEmpty()) {
-                        "Game-Safe mode automatically ${fixes.joinToString(", ")} and adds OpenXR Runtime Broker <queries>."
+                        "Game-Safe mode automatically ${fixes.joinToString(", ")} without altering native startup loaders."
                     } else {
-                        "OpenXR/VR metadata detected — Khronos OpenXR 1.1 loader & broker queries ready."
+                        "OpenXR/VR metadata detected — Game-Safe mode preserves native startup loaders."
                     },
                     severity = WarningSeverity.INFO,
                 )
@@ -460,8 +547,8 @@ class ApkPatcherEngine(private val context: Context) {
             val engineName = if (isUnity) "Unity" else "Unreal Engine"
             list.add(
                 CompatibilityDiagnostic(
-                    title = "$engineName crash protection active",
-                    detail = "Preserves uncompressed game data packs & 16KB-aligned ARM .so libraries, enables extractNativeLibs for 32/64-bit stability, injects Khronos OpenXR 1.1 loader for matching ABIs, and disables blocking startup permission dialogs.",
+                    title = "$engineName safe-boot protection active",
+                    detail = "Preserves uncompressed game data packs, 16KB-aligned native .so libraries, original extractNativeLibs mode, and startup permissions so the game boots cleanly without hanging.",
                     severity = WarningSeverity.INFO,
                 )
             )
@@ -558,6 +645,7 @@ class ApkPatcherEngine(private val context: Context) {
 
             // Pass 1: Build complete ABI map across all splits so we can prune broken/orphan ABI folders
             val libsByAbi = linkedMapOf<String, MutableSet<String>>()
+            val abisWithExistingOpenXrLoader = linkedSetOf<String>()
             for (z in allZips) {
                 val en = z.entries()
                 while (en.hasMoreElements()) {
@@ -566,7 +654,12 @@ class ApkPatcherEngine(private val context: Context) {
                     if (lower.startsWith("lib/") && lower.endsWith(".so")) {
                         val parts = name.split("/")
                         if (parts.size >= 3) {
-                            libsByAbi.getOrPut(parts[1]) { linkedSetOf() }.add(parts.last().lowercase(Locale.US))
+                            val abi = parts[1]
+                            val soName = parts.last().lowercase(Locale.US)
+                            libsByAbi.getOrPut(abi) { linkedSetOf() }.add(soName)
+                            if (soName == "libopenxr_loader.so") {
+                                abisWithExistingOpenXrLoader.add(abi)
+                            }
                         }
                     }
                 }
@@ -582,9 +675,15 @@ class ApkPatcherEngine(private val context: Context) {
 
             val isSafeUniversal = config.compatibilityMode == VrCompatibilityMode.SAFE_UNIVERSAL
             val applyUnityPhoneBootFix = isSafeUniversal && config.bypassUnityXrBootCrash && inspectResult.isUnityGame
-            val shouldSwapKhronosLoader = config.enableOpenXr && config.swapToKhronosOpenXrLoader
+            // Only swap libopenxr_loader.so in ABIs that ALREADY shipped an OpenXR loader AND when opt-in swap is enabled.
+            // Never inject libopenxr_loader.so into non-OpenXR apps (which can trigger hanging OpenXR probe loops at boot).
+            val shouldSwapKhronosLoader = config.enableOpenXr &&
+                config.swapToKhronosOpenXrLoader &&
+                abisWithExistingOpenXrLoader.isNotEmpty()
             val khronosLoaderAbisToInject = if (shouldSwapKhronosLoader) {
-                allowedAbis.filter { it == "arm64-v8a" || it == "armeabi-v7a" }.toSet()
+                allowedAbis.filter {
+                    it in abisWithExistingOpenXrLoader && (it == "arm64-v8a" || it == "armeabi-v7a")
+                }.toSet()
             } else {
                 emptySet()
             }
@@ -910,87 +1009,10 @@ class ApkPatcherEngine(private val context: Context) {
             upper.startsWith("META-INF/SIG-")
     }
 
-    private fun buildManifestPatchRequest(
+    internal fun buildManifestPatchRequest(
         inspectResult: ApkInspectResult,
         config: VrPatchConfig,
-    ): BinaryXmlPatcher.PatchRequest {
-        val perms = mutableListOf<String>()
-        val features = mutableListOf<String>()
-        val meta = mutableListOf<Pair<String, String>>()
-        val boolMeta = mutableListOf<Pair<String, Boolean>>()
-
-        val isHeadsetNative = config.compatibilityMode == VrCompatibilityMode.HEADSET_NATIVE
-
-        if (config.enableOpenXr) {
-            perms.add("org.khronos.openxr.permission.OPENXR")
-            features.add("android.hardware.vr.headtracking")
-            boolMeta.add("openxr.patcher.enabled" to true)
-            meta.add("openxr.patcher.compat_mode" to config.compatibilityMode.name.lowercase(Locale.US))
-
-            if (isHeadsetNative) {
-                perms.add("org.khronos.openxr.permission.OPENXR_SYSTEM")
-                meta.add("com.oculus.supportedDevices" to "all")
-                boolMeta.add("com.oculus.vr.focusaware" to true)
-                if (config.forceVrOnlyMode) {
-                    meta.add("com.samsung.android.vr.application.mode" to "vr_only")
-                }
-            }
-        }
-
-        if (config.enableHandTracking) {
-            perms.add("com.oculus.permission.HAND_TRACKING")
-            perms.add("android.permission.CAMERA")
-            features.add("oculus.software.handtracking")
-            features.add("android.hardware.camera")
-            if (isHeadsetNative) {
-                meta.add("com.oculus.handtracking.frequency" to config.handTrackingMode.metaValue)
-                meta.add("com.oculus.handtracking.version" to "V2.0")
-            }
-            meta.add("openxr.patcher.hand_frequency" to config.handTrackingMode.metaValue)
-            boolMeta.add("openxr.patcher.dual_hand_controllers" to config.dualHandControllers)
-            boolMeta.add("openxr.patcher.pinch_is_trigger_click" to config.pinchToClick)
-            boolMeta.add("openxr.patcher.middle_pinch_grip" to config.middlePinchGrip)
-            meta.add("openxr.patcher.pinch_threshold" to String.format(Locale.US, "%.2f", config.pinchTriggerThreshold))
-            meta.add("openxr.patcher.left_hand_path" to "/user/hand/left")
-            meta.add("openxr.patcher.right_hand_path" to "/user/hand/right")
-        }
-
-        if (config.enableGyroscope) {
-            perms.add("android.permission.HIGH_SAMPLING_RATE_SENSORS")
-            features.add("android.hardware.sensor.gyroscope")
-            features.add("android.hardware.sensor.accelerometer")
-            meta.add("openxr.patcher.gyro_mode" to config.gyroDofMode.code)
-            meta.add("openxr.patcher.gyro_sensitivity" to String.format(Locale.US, "%.2f", config.gyroSensitivity))
-            boolMeta.add("openxr.patcher.drift_correction" to config.driftCorrection)
-        }
-
-        if (config.enableSplitScreen) {
-            meta.add("openxr.patcher.stereo_mode" to "side_by_side_curved")
-            meta.add("openxr.patcher.curvature_k1" to String.format(Locale.US, "%.3f", config.curvatureK1))
-            meta.add("openxr.patcher.curvature_k2" to String.format(Locale.US, "%.3f", config.curvatureK2))
-            meta.add("openxr.patcher.ipd_mm" to String.format(Locale.US, "%.1f", config.ipdMm))
-            meta.add("openxr.patcher.fov_deg" to String.format(Locale.US, "%.0f", config.fovDegrees))
-            boolMeta.add("openxr.patcher.chromatic_fix" to config.chromaticAberrationFix)
-        }
-
-        if (inspectResult.isUnityGame) {
-            boolMeta.add("unityplayer.SkipPermissionsDialog" to true)
-        }
-
-        return BinaryXmlPatcher.PatchRequest(
-            permissions = perms,
-            optionalFeatures = features,
-            metaData = meta,
-            booleanMetaData = boolMeta,
-            stripSplitFlags = inspectResult.isSplitBundle,
-            relaxVrRequirements = true,
-            ensureLauncherCategory = !isHeadsetNative,
-            softenVrOnlyMode = !isHeadsetNative,
-            forceExtractNativeLibs = config.forceExtractNativeLibs,
-            injectOpenXrBrokerQueries = config.enableOpenXr,
-            minTargetSdkVersion = if (config.bumpLegacyTargetSdkFor32Bit) 24 else null,
-        )
-    }
+    ): BinaryXmlPatcher.PatchRequest = createManifestPatchRequest(inspectResult, config)
 
     private fun buildVrProfileJson(inspect: ApkInspectResult, config: VrPatchConfig): String {
         val root = JSONObject().apply {

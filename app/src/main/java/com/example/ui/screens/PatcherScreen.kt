@@ -278,12 +278,12 @@ fun PatcherScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                         CompactToggleRow(
-                                            title = "Swap to Khronos OpenXR 1.1 Loader (Monado / Phone Compositor)",
+                                            title = "Swap Quest OpenXR Loader to Khronos 1.1 (for Monado)",
                                             checked = uiState.config.swapToKhronosOpenXrLoader,
                                             onCheckedChange = { v -> onUpdateConfig { it.copy(swapToKhronosOpenXrLoader = v) } },
                                         )
                                         CompactToggleRow(
-                                            title = "Extract Native Libs (Unity / 32-bit ARMv7 Fix)",
+                                            title = "Force Extract Native Libs (Legacy 32-bit Fix)",
                                             checked = uiState.config.forceExtractNativeLibs,
                                             onCheckedChange = { v -> onUpdateConfig { it.copy(forceExtractNativeLibs = v) } },
                                         )
@@ -342,6 +342,13 @@ fun PatcherScreen(
                                                 checked = uiState.config.middlePinchGrip,
                                                 onCheckedChange = { v -> onUpdateConfig { it.copy(middlePinchGrip = v) } },
                                             )
+                                            if (uiState.config.compatibilityMode == VrCompatibilityMode.SAFE_UNIVERSAL) {
+                                                CompactToggleRow(
+                                                    title = "Add CAMERA Permission (Opt-in Optical Hands)",
+                                                    checked = uiState.config.injectCameraPermission,
+                                                    onCheckedChange = { v -> onUpdateConfig { it.copy(injectCameraPermission = v) } },
+                                                )
+                                            }
                                         }
                                         if (uiState.config.enableGyroscope) {
                                             Text(

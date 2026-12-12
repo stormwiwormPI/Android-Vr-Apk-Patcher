@@ -24,8 +24,8 @@ enum class VrCompatibilityMode(val label: String, val description: String) {
 
 enum class AbiCompatibilityMode(val label: String, val description: String) {
     AUTO_ALL_ARM(
-        label = "Auto (All ARM)",
-        description = "Keeps complete arm64-v8a & armeabi-v7a libraries and removes broken/partial ABI folders that cause launch crashes.",
+        label = "Auto (All Complete)",
+        description = "Keeps all complete CPU architectures (arm64-v8a, armeabi-v7a, x86_64) and only removes broken/partial ABI folders.",
     ),
     FORCE_ARMEABI_V7A(
         label = "32-bit armeabi-v7a",
@@ -51,13 +51,14 @@ data class CompatibilityDiagnostic(
 
 data class VrPatchConfig(
     val enableOpenXr: Boolean = true,
-    val swapToKhronosOpenXrLoader: Boolean = true,
+    val swapToKhronosOpenXrLoader: Boolean = false,
     val compatibilityMode: VrCompatibilityMode = VrCompatibilityMode.SAFE_UNIVERSAL,
     val abiMode: AbiCompatibilityMode = AbiCompatibilityMode.AUTO_ALL_ARM,
-    val forceExtractNativeLibs: Boolean = true,
+    val forceExtractNativeLibs: Boolean = false,
     val bumpLegacyTargetSdkFor32Bit: Boolean = true,
     val bypassUnityXrBootCrash: Boolean = false,
     val enableHandTracking: Boolean = true,
+    val injectCameraPermission: Boolean = false,
     val dualHandControllers: Boolean = true,
     val handTrackingMode: HandTrackingMode = HandTrackingMode.HIGH,
     val pinchToClick: Boolean = true,

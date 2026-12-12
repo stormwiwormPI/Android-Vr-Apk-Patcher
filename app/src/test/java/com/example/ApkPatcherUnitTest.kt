@@ -1,6 +1,8 @@
 package com.example
 
 import com.example.model.AbiCompatibilityMode
+import com.example.model.ApkInspectResult
+import com.example.model.VrPatchConfig
 import com.example.patcher.ApkPatcherEngine
 import com.example.patcher.ApkSigner
 import com.example.patcher.BinaryXmlPatcher
@@ -180,23 +182,66 @@ class ApkPatcherUnitTest {
         val autoSelection = ApkPatcherEngine.resolveAllowedAbis(mixedUnityLibs, AbiCompatibilityMode.AUTO_ALL_ARM)
         assertEquals(setOf("armeabi-v7a"), autoSelection)
 
-        // When both arm64-v8a and armeabi-v7a are complete, AUTO_ALL_ARM keeps both
-        val completeDualArm = mapOf(
+        // When arm64-v8a, armeabi-v7a, and x86_64 are all complete, AUTO_ALL_ARM keeps all of them
+        val completeMultiAbi = mapOf(
             "armeabi-v7a" to setOf("libunity.so", "libmain.so", "libil2cpp.so"),
             "arm64-v8a" to setOf("libunity.so", "libmain.so", "libil2cpp.so"),
+            "x86_64" to setOf("libunity.so", "libmain.so", "libil2cpp.so"),
         )
         assertEquals(
-            setOf("armeabi-v7a", "arm64-v8a"),
-            ApkPatcherEngine.resolveAllowedAbis(completeDualArm, AbiCompatibilityMode.AUTO_ALL_ARM),
+            setOf("armeabi-v7a", "arm64-v8a", "x86_64"),
+            ApkPatcherEngine.resolveAllowedAbis(completeMultiAbi, AbiCompatibilityMode.AUTO_ALL_ARM),
         )
         assertEquals(
             setOf("armeabi-v7a"),
-            ApkPatcherEngine.resolveAllowedAbis(completeDualArm, AbiCompatibilityMode.FORCE_ARMEABI_V7A),
+            ApkPatcherEngine.resolveAllowedAbis(completeMultiAbi, AbiCompatibilityMode.FORCE_ARMEABI_V7A),
         )
         assertEquals(
             setOf("arm64-v8a"),
-            ApkPatcherEngine.resolveAllowedAbis(completeDualArm, AbiCompatibilityMode.PREFER_ARM64),
+            ApkPatcherEngine.resolveAllowedAbis(completeMultiAbi, AbiCompatibilityMode.PREFER_ARM64),
         )
+    }
+
+    @Test
+    fun safeUniversalDefaults_doNotInjectHangingPermissionsOrExtractNativeLibs() {
+        val defaultConfig = VrPatchConfig()
+        assertFalse("forceExtractNativeLibs must default to false", defaultConfig.forceExtractNativeLibs)
+        assertFalse("swapToKhronosOpenXrLoader must default to false", defaultConfig.swapToKhronosOpenXrLoader)
+        assertFalse("bypassUnityXrBootCrash must default to false", defaultConfig.bypassUnityXrBootCrash)
+        assertFalse("injectCameraPermission must default to false", defaultConfig.injectCameraPermission)
+
+        val unityInspect = ApkInspectResult(
+            sourcePath = "/tmp/game.apk",
+            fileName = "game.apk",
+            appLabel = "Unity Game",
+            packageName = "com.example.unitygame",
+            versionName = "1.0",
+            versionCode = 1L,
+            sizeBytes = 10_000_000L,
+            minSdk = 24,
+            targetSdk = 34,
+            nativeAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            detectedEngine = "Unity (IL2CPP)",
+            existingPermissions = emptyList(),
+            hasOpenXrLoader = false,
+            hasExistingVrMeta = false,
+            dexCount = 2,
+            entryCount = 200,
+            hasV2SignatureBlock = true,
+            isUnityGame = true,
+        )
+
+        val req = ApkPatcherEngine.createManifestPatchRequest(unityInspect, defaultConfig)
+        assertFalse("Must not inject dangerous CAMERA permission by default", "android.permission.CAMERA" in req.permissions)
+        assertFalse("Must not inject Oculus hand tracking permission in Safe Universal", "com.oculus.permission.HAND_TRACKING" in req.permissions)
+        assertFalse("Must not flip extractNativeLibs by default", req.forceExtractNativeLibs)
+        assertFalse("Must not inject SkipPermissionsDialog by default", req.booleanMetaData.any { it.first == "unityplayer.SkipPermissionsDialog" })
+        assertFalse("Must not inject OpenXR broker queries into non-OpenXR apps", req.injectOpenXrBrokerQueries)
+        // Dual hand tracking metadata must remain active
+        assertTrue(req.booleanMetaData.any { it.first == "openxr.patcher.dual_hand_controllers" && it.second })
+        assertTrue(req.booleanMetaData.any { it.first == "openxr.patcher.pinch_is_trigger_click" && it.second })
+        assertTrue(req.metaData.any { it.first == "openxr.patcher.left_hand_path" && it.second == "/user/hand/left" })
+        assertTrue(req.metaData.any { it.first == "openxr.patcher.right_hand_path" && it.second == "/user/hand/right" })
     }
 
     @Test
@@ -408,12 +453,20 @@ class ApkPatcherUnitTest {
                 val patched = BinaryXmlPatcher.patch(
                     manifestBytes!!,
                     BinaryXmlPatcher.PatchRequest(
-                        permissions = listOf("org.khronos.openxr.permission.OPENXR", "com.oculus.permission.HAND_TRACKING"),
-                        optionalFeatures = listOf("android.hardware.vr.headtracking", "oculus.software.handtracking"),
-                        metaData = listOf("openxr.patcher.curvature_k1" to "0.240"),
-                        booleanMetaData = listOf("openxr.patcher.enabled" to true, "unityplayer.SkipPermissionsDialog" to true),
+                        permissions = listOf("org.khronos.openxr.permission.OPENXR", "android.permission.HIGH_SAMPLING_RATE_SENSORS"),
+                        optionalFeatures = listOf("android.hardware.vr.headtracking", "android.hardware.sensor.gyroscope"),
+                        metaData = listOf(
+                            "openxr.patcher.curvature_k1" to "0.240",
+                            "openxr.patcher.left_hand_path" to "/user/hand/left",
+                            "openxr.patcher.right_hand_path" to "/user/hand/right",
+                        ),
+                        booleanMetaData = listOf(
+                            "openxr.patcher.enabled" to true,
+                            "openxr.patcher.dual_hand_controllers" to true,
+                            "openxr.patcher.pinch_is_trigger_click" to true,
+                        ),
                         relaxVrRequirements = true,
-                        forceExtractNativeLibs = true,
+                        forceExtractNativeLibs = false,
                         injectOpenXrBrokerQueries = true,
                         minTargetSdkVersion = 24,
                     ),
@@ -460,8 +513,21 @@ class ApkPatcherUnitTest {
                     assertEquals("zipalign -c -P 16 4 failed", 0, proc.waitFor())
                 }
                 if (aapt2.exists()) {
-                    val proc = ProcessBuilder(aapt2.absolutePath, "dump", "badging", outApk.absolutePath).start()
-                    assertEquals("aapt2 dump badging failed on patched binary XML", 0, proc.waitFor())
+                    val badgingProc = ProcessBuilder(aapt2.absolutePath, "dump", "badging", outApk.absolutePath)
+                        .redirectErrorStream(true).start()
+                    val badgingOut = badgingProc.inputStream.bufferedReader().readText()
+                    assertEquals("aapt2 dump badging failed:\n$badgingOut", 0, badgingProc.waitFor())
+
+                    val treeProc = ProcessBuilder(
+                        aapt2.absolutePath, "dump", "xmltree", "--file", "AndroidManifest.xml", outApk.absolutePath
+                    ).redirectErrorStream(true).start()
+                    val treeOut = treeProc.inputStream.bufferedReader().readText()
+                    assertEquals("aapt2 dump xmltree failed:\n$treeOut", 0, treeProc.waitFor())
+                    assertTrue("xmltree missing dual_hand_controllers:\n$treeOut", treeOut.contains("openxr.patcher.dual_hand_controllers"))
+                    assertTrue("xmltree missing pinch_is_trigger_click:\n$treeOut", treeOut.contains("openxr.patcher.pinch_is_trigger_click"))
+                    assertTrue("xmltree missing /user/hand/left:\n$treeOut", treeOut.contains("/user/hand/left"))
+                    assertTrue("xmltree missing /user/hand/right:\n$treeOut", treeOut.contains("/user/hand/right"))
+                    assertFalse("xmltree reported error:\n$treeOut", treeOut.contains("error:", ignoreCase = true))
                 }
             }
         } finally {
