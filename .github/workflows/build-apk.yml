@@ -65,3 +65,4 @@ jobs:
         run: |
           cp app-debug.apk "$RUNNER_TEMP/xr-patcher.apk"
           gh release upload VrPatcherRelease "$RUNNER_TEMP/xr-patcher.apk" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release delete-asset VrPatcherRelease app-debug.apk --yes --repo "$GITHUB_REPOSITORY" || true
