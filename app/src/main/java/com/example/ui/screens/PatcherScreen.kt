@@ -278,13 +278,23 @@ fun PatcherScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                         CompactToggleRow(
-                                            title = "Extract Native Libs (Unity / ARMv7 Fix)",
+                                            title = "Swap to Khronos OpenXR 1.1 Loader (Monado / Phone Compositor)",
+                                            checked = uiState.config.swapToKhronosOpenXrLoader,
+                                            onCheckedChange = { v -> onUpdateConfig { it.copy(swapToKhronosOpenXrLoader = v) } },
+                                        )
+                                        CompactToggleRow(
+                                            title = "Extract Native Libs (Unity / 32-bit ARMv7 Fix)",
                                             checked = uiState.config.forceExtractNativeLibs,
                                             onCheckedChange = { v -> onUpdateConfig { it.copy(forceExtractNativeLibs = v) } },
                                         )
+                                        CompactToggleRow(
+                                            title = "Upgrade Legacy 32-bit targetSdk (<24 → 24)",
+                                            checked = uiState.config.bumpLegacyTargetSdkFor32Bit,
+                                            onCheckedChange = { v -> onUpdateConfig { it.copy(bumpLegacyTargetSdkFor32Bit = v) } },
+                                        )
                                         if (uiState.config.compatibilityMode == VrCompatibilityMode.SAFE_UNIVERSAL) {
                                             CompactToggleRow(
-                                                title = "Unity Safe Phone Boot (Bypass Hard VR Init)",
+                                                title = "Unity 2D Fallback Boot (Bypass Hard VR Init)",
                                                 checked = uiState.config.bypassUnityXrBootCrash,
                                                 onCheckedChange = { v -> onUpdateConfig { it.copy(bypassUnityXrBootCrash = v) } },
                                             )

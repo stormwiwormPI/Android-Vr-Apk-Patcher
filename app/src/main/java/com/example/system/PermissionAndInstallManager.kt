@@ -16,6 +16,11 @@ import java.io.File
 
 object PermissionAndInstallManager {
 
+    const val URL_KHRONOS_RUNTIME_BROKER =
+        "https://play.google.com/store/apps/details?id=org.khronos.openxr.runtime_broker"
+    const val URL_MONADO_ANDROID =
+        "https://gitlab.freedesktop.org/monado/monado"
+
     fun checkReadiness(context: Context): PermissionReadiness {
         val pm = context.packageManager
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -42,6 +47,46 @@ object PermissionAndInstallManager {
             false
         }
 
+        // Live check for OpenXR Runtime Broker (installable or system)
+        val installableBroker = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveContentProvider("org.khronos.openxr.runtime_broker", PackageManager.ComponentInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.resolveContentProvider("org.khronos.openxr.runtime_broker", 0)
+            }
+        }.getOrNull()
+
+        val systemBroker = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveContentProvider("org.khronos.openxr.system_runtime_broker", PackageManager.ComponentInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.resolveContentProvider("org.khronos.openxr.system_runtime_broker", 0)
+            }
+        }.getOrNull()
+
+        val brokerPkg = installableBroker?.packageName ?: systemBroker?.packageName
+
+        // Live check for installed OpenXR phone compositors / runtimes (e.g., Monado Android)
+        val runtimeServices = runCatching {
+            val intent = Intent("org.khronos.openxr.OpenXRRuntimeService")
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentServices(intent, 0)
+            }
+            resolved.mapNotNull { ri ->
+                val pkg = ri.serviceInfo?.packageName ?: return@mapNotNull null
+                val label = runCatching { ri.loadLabel(pm).toString() }.getOrNull()
+                if (!label.isNullOrBlank() && label != pkg) "$label ($pkg)" else pkg
+            }.distinct()
+        }.getOrDefault(emptyList())
+
+        val supportedAbis = runCatching { Build.SUPPORTED_ABIS?.toList().orEmpty() }.getOrDefault(emptyList())
+        val supports32Bit = runCatching { Build.SUPPORTED_32_BIT_ABIS?.isNotEmpty() ?: false }.getOrDefault(false)
+
         return PermissionReadiness(
             canInstallPackages = canInstall,
             hasCameraPermission = hasCameraPerm,
@@ -50,6 +95,11 @@ object PermissionAndInstallManager {
             hasCameraHardware = hasCameraHw,
             hasVrHeadtrackingFeature = hasVrHeadtracking,
             supportsHighRateSensors = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+            hasOpenXrRuntimeBroker = brokerPkg != null,
+            openXrBrokerPackage = brokerPkg,
+            detectedOpenXrRuntimes = runtimeServices,
+            supports32BitArm = supports32Bit,
+            supportedAbis = supportedAbis,
         )
     }
 
@@ -73,6 +123,18 @@ object PermissionAndInstallManager {
 
     fun createUninstallPackageIntent(packageName: String): Intent {
         return Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun createLaunchPackageIntent(context: Context, packageName: String): Intent? {
+        return context.packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun createOpenUrlIntent(url: String): Intent {
+        return Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }

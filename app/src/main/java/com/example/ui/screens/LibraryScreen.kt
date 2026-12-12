@@ -29,6 +29,8 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -65,6 +67,8 @@ fun LibraryScreen(
     records: List<PatchedApkRecord>,
     onOpenUnknownSourcesSettings: () -> Unit,
     onRequestCameraPermission: () -> Unit,
+    onOpenBrokerApp: (String?) -> Unit,
+    onOpenMonadoGuide: () -> Unit,
     onInstallClick: (PatchedApkRecord) -> Unit,
     onExportClick: (PatchedApkRecord) -> Unit,
     onInspectDiffClick: (PatchedApkRecord) -> Unit,
@@ -156,9 +160,76 @@ fun LibraryScreen(
                                 detail = if (readiness.hasVrHeadtrackingFeature) {
                                     "System reports native VR headtracking support"
                                 } else {
-                                    "Standard phone/tablet — patched APKs inject OpenXR & SBS metadata"
+                                    "Standard phone/tablet — patched APKs inject Khronos OpenXR 1.1 loader & broker queries"
                                 },
                                 granted = true,
+                                actionLabel = null,
+                                actionTag = "",
+                                onAction = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            item(key = "openxr_compositor_section") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Phone OpenXR Compositor & 32-Bit Support",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                    )
+                    Card(
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            PermissionRow(
+                                icon = Icons.Rounded.Layers,
+                                title = "OpenXR Runtime Broker",
+                                detail = if (readiness.hasOpenXrRuntimeBroker) {
+                                    "Installed (${readiness.openXrBrokerPackage ?: "system"}) — routes patched OpenXR apps to your active phone compositor."
+                                } else {
+                                    "Not installed — install Khronos OpenXR Runtime Broker so patched OpenXR/Quest games can connect to Monado on a phone."
+                                },
+                                granted = readiness.hasOpenXrRuntimeBroker,
+                                actionLabel = if (readiness.hasOpenXrRuntimeBroker) "Open" else "Get",
+                                actionTag = "openxr_broker_action_button",
+                                onAction = { onOpenBrokerApp(readiness.openXrBrokerPackage) },
+                            )
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            PermissionRow(
+                                icon = Icons.Rounded.ViewInAr,
+                                title = "OpenXR Phone Compositor (Monado)",
+                                detail = if (readiness.detectedOpenXrRuntimes.isNotEmpty()) {
+                                    "Active runtime(s): ${readiness.detectedOpenXrRuntimes.joinToString(", ")}"
+                                } else {
+                                    "No phone OpenXR compositor detected yet. Install Monado Android (open-source Cardboard/gyro compositor) and select it in the Runtime Broker."
+                                },
+                                granted = readiness.detectedOpenXrRuntimes.isNotEmpty(),
+                                actionLabel = if (readiness.detectedOpenXrRuntimes.isNotEmpty()) null else "Monado",
+                                actionTag = "openxr_monado_action_button",
+                                onAction = onOpenMonadoGuide,
+                            )
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            PermissionRow(
+                                icon = Icons.Rounded.Memory,
+                                title = "32-Bit ARM (armeabi-v7a) Hardware",
+                                detail = if (readiness.supports32BitArm) {
+                                    "Supported natively (${readiness.supportedAbis.joinToString(", ")}) — 32-bit games patch, upgrade targetSdk, and run directly."
+                                } else {
+                                    "64-bit-only ARMv9 CPU (${readiness.supportedAbis.joinToString(", ")}). 32-bit-only APKs require a 32-bit translator/container (ZettaBridge, Armbat, or VPhoneOS) or an arm64-v8a build."
+                                },
+                                granted = readiness.supports32BitArm,
                                 actionLabel = null,
                                 actionTag = "",
                                 onAction = {},

@@ -322,6 +322,27 @@ private fun XrPatcherRoot(
                                 onRequestCameraPermission = {
                                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                 },
+                                onOpenBrokerApp = { brokerPkg ->
+                                    val launchIntent = brokerPkg?.let {
+                                        PermissionAndInstallManager.createLaunchPackageIntent(context, it)
+                                    }
+                                    if (launchIntent != null) {
+                                        context.startActivity(launchIntent)
+                                    } else {
+                                        context.startActivity(
+                                            PermissionAndInstallManager.createOpenUrlIntent(
+                                                PermissionAndInstallManager.URL_KHRONOS_RUNTIME_BROKER
+                                            )
+                                        )
+                                    }
+                                },
+                                onOpenMonadoGuide = {
+                                    context.startActivity(
+                                        PermissionAndInstallManager.createOpenUrlIntent(
+                                            PermissionAndInstallManager.URL_MONADO_ANDROID
+                                        )
+                                    )
+                                },
                                 onInstallClick = viewModel::installRecord,
                                 onExportClick = startExport,
                                 onInspectDiffClick = viewModel::openManifestDiff,

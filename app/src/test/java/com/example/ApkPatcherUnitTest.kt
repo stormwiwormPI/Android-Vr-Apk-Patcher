@@ -132,6 +132,45 @@ class ApkPatcherUnitTest {
     }
 
     @Test
+    fun binaryXmlPatcher_injectsOpenXrBrokerQueriesAndBumpsLegacy32BitTargetSdk() {
+        val legacyManifest = buildLegacy32BitManifest(targetSdk = 19)
+        val before = BinaryXmlPatcher.inspect(legacyManifest)
+        assertEquals(19, before.targetSdkVersion)
+        assertFalse(before.hasOpenXrBrokerQueries)
+
+        val result = BinaryXmlPatcher.patch(
+            legacyManifest,
+            BinaryXmlPatcher.PatchRequest(
+                permissions = listOf("org.khronos.openxr.permission.OPENXR"),
+                optionalFeatures = listOf("android.hardware.vr.headtracking"),
+                metaData = emptyList(),
+                injectOpenXrBrokerQueries = true,
+                minTargetSdkVersion = 24,
+            ),
+        )
+        assertTrue("Should inject OpenXR Runtime Broker <queries>", result.addedOpenXrBrokerQueries)
+        assertEquals(19, result.bumpedLegacyTargetSdkFrom)
+
+        val after = BinaryXmlPatcher.inspect(result.patchedBytes)
+        assertTrue("Inspect should detect injected OpenXR broker queries", after.hasOpenXrBrokerQueries)
+        assertEquals(24, after.targetSdkVersion)
+
+        // Idempotency check
+        val second = BinaryXmlPatcher.patch(
+            result.patchedBytes,
+            BinaryXmlPatcher.PatchRequest(
+                permissions = listOf("org.khronos.openxr.permission.OPENXR"),
+                optionalFeatures = listOf("android.hardware.vr.headtracking"),
+                metaData = emptyList(),
+                injectOpenXrBrokerQueries = true,
+                minTargetSdkVersion = 24,
+            ),
+        )
+        assertFalse("Second pass should not re-add queries", second.addedOpenXrBrokerQueries)
+        assertEquals(null, second.bumpedLegacyTargetSdkFrom)
+    }
+
+    @Test
     fun apkPatcherEngine_resolvesArmv7AndPrunesIncompleteMixedAbis() {
         // Classic Unity crash case: full armeabi-v7a engine libs + stray arm64-v8a analytics .so
         val mixedUnityLibs = mapOf(
@@ -374,10 +413,23 @@ class ApkPatcherUnitTest {
                         metaData = listOf("openxr.patcher.curvature_k1" to "0.240"),
                         booleanMetaData = listOf("openxr.patcher.enabled" to true, "unityplayer.SkipPermissionsDialog" to true),
                         relaxVrRequirements = true,
+                        forceExtractNativeLibs = true,
+                        injectOpenXrBrokerQueries = true,
+                        minTargetSdkVersion = 24,
                     ),
                 )
                 sources.add(0, ApkSigner.ApkEntrySource.Memory("AndroidManifest.xml", patched.patchedBytes, stored = false))
                 sources.add(ApkSigner.ApkEntrySource.Memory("assets/openxr_patch/vr_profile.json", """{"ok":true}""".toByteArray(), stored = false))
+
+                // Verify app-debug.apk actually bundles both official Khronos OpenXR 1.1 loaders
+                assertTrue(
+                    "app-debug.apk must bundle arm64-v8a Khronos libopenxr_loader.so",
+                    zip.getEntry("assets/openxr_loaders/arm64-v8a/libopenxr_loader.so") != null,
+                )
+                assertTrue(
+                    "app-debug.apk must bundle armeabi-v7a Khronos libopenxr_loader.so",
+                    zip.getEntry("assets/openxr_loaders/armeabi-v7a/libopenxr_loader.so") != null,
+                )
 
                 var progressCalls = 0
                 ApkSigner.buildAlignedAndSignedApkStreaming(
@@ -458,6 +510,33 @@ class ApkPatcherUnitTest {
                 startElem(4, emptyList()),
                 startElem(5, listOf(attrBool(3, 1, false))), // <application android:extractNativeLibs="false">
                 endElem(5),
+                endElem(4),
+                endNs(2, 3),
+            ),
+        )
+    }
+
+    private fun buildLegacy32BitManifest(targetSdk: Int): ByteArray {
+        val strings = listOf(
+            "name",                                     // 0 -> 0x01010003
+            "targetSdkVersion",                         // 1 -> 0x01010270
+            "android",                                  // 2
+            "http://schemas.android.com/apk/res/android", // 3
+            "manifest",                                 // 4
+            "uses-sdk",                                 // 5
+            "application",                              // 6
+        )
+        val resIds = listOf(0x01010003, 0x01010270)
+        return assembleAxml(
+            strings = strings,
+            resIds = resIds,
+            chunks = listOf(
+                startNs(2, 3),
+                startElem(4, emptyList()),
+                startElem(5, listOf(TestAttr(3, 1, -1, 0x10, targetSdk))), // <uses-sdk android:targetSdkVersion="19">
+                endElem(5),
+                startElem(6, emptyList()),
+                endElem(6),
                 endElem(4),
                 endNs(2, 3),
             ),

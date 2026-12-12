@@ -321,6 +321,7 @@ class ApkPatcherEngine(private val context: Context) {
             abisWithCore = abisWithCore,
             allAbis = abis,
             hasPairIp = hasPairIp,
+            targetSdk = info?.targetSdkVersion ?: targetSdk,
             axmlInfo = info,
         )
 
@@ -375,6 +376,7 @@ class ApkPatcherEngine(private val context: Context) {
         abisWithCore: Set<String>,
         allAbis: List<String>,
         hasPairIp: Boolean,
+        targetSdk: Int,
         axmlInfo: BinaryXmlPatcher.InspectInfo?,
     ): List<CompatibilityDiagnostic> {
         val list = mutableListOf<CompatibilityDiagnostic>()
@@ -410,15 +412,25 @@ class ApkPatcherEngine(private val context: Context) {
             )
         }
 
+        if (targetSdk in 1 until 24) {
+            list.add(
+                CompatibilityDiagnostic(
+                    title = "Legacy 32-bit targetSdk ($targetSdk) auto-upgrade",
+                    detail = "Android 14+ refuses to install older 32-bit games with targetSdk < 23. XR Patcher will bump targetSdkVersion to 24 inside binary AndroidManifest.xml so it installs cleanly.",
+                    severity = WarningSeverity.INFO,
+                )
+            )
+        }
+
         if (hasQuestExclusiveRuntime) {
             list.add(
                 CompatibilityDiagnostic(
-                    title = "Meta Quest native VR runtime required",
+                    title = "Meta Quest OpenXR compositor bridge enabled",
                     detail = "Detected Quest/OpenXR native libraries (${buildList {
                         if (hasOculusNative) add("Oculus/OVRPlugin")
                         if (hasOpenXrLoader) add("OpenXR Loader")
                         if (hasUnitySubsystems) add("Unity XR Subsystems")
-                    }.joinToString(", ")}). Games built exclusively for Meta Horizon OS (like Gorilla Tag or Animal Company) depend on Quest's native OpenXR compositor & Oculus Platform services, which are absent on standard phones. Safe Phone Boot patches boot.config & XR subsystems for games with a 2D fallback, or use Quest HMD mode on a headset.",
+                    }.joinToString(", ")}). XR Patcher swaps Meta's Horizon-OS-locked libopenxr_loader.so for the official Khronos OpenXR 1.1 loader and injects Android 11+ Runtime Broker <queries>. Install the Khronos OpenXR Runtime Broker + Monado Android phone compositor (in Library) to route stereo frames & gyro on a phone. Note: games requiring Meta's closed Oculus Platform entitlement servers (com.oculus.ocms) may still require a Quest.",
                     severity = WarningSeverity.WARNING,
                 )
             )
@@ -437,9 +449,9 @@ class ApkPatcherEngine(private val context: Context) {
                 CompatibilityDiagnostic(
                     title = "Meta Quest / OpenXR manifest detected",
                     detail = if (fixes.isNotEmpty()) {
-                        "Game-Safe mode automatically ${fixes.joinToString(", ")}."
+                        "Game-Safe mode automatically ${fixes.joinToString(", ")} and adds OpenXR Runtime Broker <queries>."
                     } else {
-                        "OpenXR/VR metadata detected."
+                        "OpenXR/VR metadata detected — Khronos OpenXR 1.1 loader & broker queries ready."
                     },
                     severity = WarningSeverity.INFO,
                 )
@@ -449,7 +461,7 @@ class ApkPatcherEngine(private val context: Context) {
             list.add(
                 CompatibilityDiagnostic(
                     title = "$engineName crash protection active",
-                    detail = "Preserves uncompressed game data packs & 16KB-aligned ARM .so libraries, enables extractNativeLibs for 32/64-bit stability, skips GearVR vr_only flags, and disables blocking startup permission dialogs.",
+                    detail = "Preserves uncompressed game data packs & 16KB-aligned ARM .so libraries, enables extractNativeLibs for 32/64-bit stability, injects Khronos OpenXR 1.1 loader for matching ABIs, and disables blocking startup permission dialogs.",
                     severity = WarningSeverity.INFO,
                 )
             )
@@ -480,9 +492,9 @@ class ApkPatcherEngine(private val context: Context) {
                 val isArm32Only = allAbis.all { it == "armeabi-v7a" || it == "armeabi" } && !supports32Bit
                 list.add(
                     CompatibilityDiagnostic(
-                        title = if (isArm32Only) "32-bit armeabi-v7a game on 64-bit-only phone" else "CPU architecture mismatch",
+                        title = if (isArm32Only) "32-bit armeabi-v7a game on 64-bit-only ARMv9 phone" else "CPU architecture mismatch",
                         detail = if (isArm32Only) {
-                            "This game only ships 32-bit ARM (armeabi-v7a) binaries, but this phone's CPU only supports 64-bit (${deviceAbis.joinToString(", ")}). You can still patch & export it for a 32-bit-capable device, or import an arm64-v8a build."
+                            "This APK only contains 32-bit armeabi-v7a machine code, and this phone's ARMv9 CPU removed 32-bit hardware execution (${deviceAbis.joinToString(", ")}). You can still patch & export it for a 32-bit-capable device, run it inside a 32-bit ARM translator/container (like ZettaBridge, Armbat, or VPhoneOS), or import an arm64-v8a build."
                         } else {
                             "APK contains ${allAbis.joinToString(", ")}, while this device supports ${deviceAbis.joinToString(", ")}."
                         },
@@ -570,6 +582,13 @@ class ApkPatcherEngine(private val context: Context) {
 
             val isSafeUniversal = config.compatibilityMode == VrCompatibilityMode.SAFE_UNIVERSAL
             val applyUnityPhoneBootFix = isSafeUniversal && config.bypassUnityXrBootCrash && inspectResult.isUnityGame
+            val shouldSwapKhronosLoader = config.enableOpenXr && config.swapToKhronosOpenXrLoader
+            val khronosLoaderAbisToInject = if (shouldSwapKhronosLoader) {
+                allowedAbis.filter { it == "arm64-v8a" || it == "armeabi-v7a" }.toSet()
+            } else {
+                emptySet()
+            }
+            var replacedExistingLoaderCount = 0
             // Always store native .so uncompressed + 16KB aligned (works with both extractNativeLibs=true and false!)
             val forceStoreNativeLibs = true
 
@@ -597,6 +616,14 @@ class ApkPatcherEngine(private val context: Context) {
                     if (isNativeSo && allowedAbis.isNotEmpty()) {
                         val parts = name.split("/")
                         if (parts.size >= 3 && parts[1] !in allowedAbis) {
+                            continue
+                        }
+                        // Replace Meta's vendor-locked libopenxr_loader.so with official Khronos 1.1 loader
+                        if (parts.size >= 3 &&
+                            parts[1] in khronosLoaderAbisToInject &&
+                            parts.last().equals("libopenxr_loader.so", ignoreCase = true)
+                        ) {
+                            replacedExistingLoaderCount++
                             continue
                         }
                     }
@@ -677,6 +704,8 @@ class ApkPatcherEngine(private val context: Context) {
             patchedManifest = manifestOut
 
             val extraFixNotes = buildList {
+                if (manifestOut.addedOpenXrBrokerQueries) add("OpenXR broker <queries>")
+                if (manifestOut.bumpedLegacyTargetSdkFrom != null) add("targetSdk ${manifestOut.bumpedLegacyTargetSdkFrom}→24")
                 if (manifestOut.forcedExtractNativeLibs) add("extractNativeLibs=true")
                 if (manifestOut.relaxedVrRequirementCount > 0) add("relaxed ${manifestOut.relaxedVrRequirementCount} VR reqs")
                 if (manifestOut.addedLauncherCategory) add("added launcher icon")
@@ -751,14 +780,42 @@ class ApkPatcherEngine(private val context: Context) {
                 injectedAssetPaths.add(runtimeAsset)
             }
 
+            // Inject official Khronos OpenXR 1.1 libopenxr_loader.so strictly for the APK's resolved ABIs
+            val injectedLoaderAbis = mutableListOf<String>()
+            for (abi in khronosLoaderAbisToInject) {
+                val loaderBytes = runCatching {
+                    context.assets.open("openxr_loaders/$abi/libopenxr_loader.so").use { it.readBytes() }
+                }.getOrNull()
+                if (loaderBytes != null && loaderBytes.isNotEmpty()) {
+                    val targetEntryPath = "lib/$abi/libopenxr_loader.so"
+                    entrySources.add(
+                        ApkSigner.ApkEntrySource.Memory(
+                            name = targetEntryPath,
+                            bytes = loaderBytes,
+                            stored = true,
+                            alignment = 16384,
+                        )
+                    )
+                    injectedLoaderAbis.add(abi)
+                    injectedAssetPaths.add(
+                        if (replacedExistingLoaderCount > 0) "$targetEntryPath (Khronos 1.1 swap)"
+                        else "$targetEntryPath (Khronos 1.1)"
+                    )
+                }
+            }
+
             val unityNotes = buildList {
+                if (injectedLoaderAbis.isNotEmpty()) {
+                    val verb = if (replacedExistingLoaderCount > 0) "swapped" else "injected"
+                    add("$verb Khronos OpenXR loader (${injectedLoaderAbis.joinToString("+")})")
+                }
                 if (patchedBootConfig) add("boot.config vr-enabled=0")
                 if (bypassedXrSubsystems > 0) add("bypassed $bypassedXrSubsystems XR subsystem(s)")
             }
             val unitySuffix = if (unityNotes.isNotEmpty()) " • ${unityNotes.joinToString(", ")}" else ""
             steps[2] = steps[2].copy(
                 status = StepStatus.SUCCESS,
-                detail = "Prepared ${injectedAssetPaths.size} OpenXR & SBS shader assets$unitySuffix",
+                detail = "Prepared ${injectedAssetPaths.size} OpenXR & SBS assets$unitySuffix",
             )
 
             // Step 4: Stream, Zipalign (4B/16KB) & Sign (APK v1 + v2)
@@ -930,6 +987,8 @@ class ApkPatcherEngine(private val context: Context) {
             ensureLauncherCategory = !isHeadsetNative,
             softenVrOnlyMode = !isHeadsetNative,
             forceExtractNativeLibs = config.forceExtractNativeLibs,
+            injectOpenXrBrokerQueries = config.enableOpenXr,
+            minTargetSdkVersion = if (config.bumpLegacyTargetSdkFor32Bit) 24 else null,
         )
     }
 

@@ -30,10 +30,12 @@ class PatchedApkRepository(private val context: Context) {
 
     private object PrefKeys {
         val ENABLE_OPENXR = booleanPreferencesKey("enable_openxr")
+        val SWAP_KHRONOS_LOADER = booleanPreferencesKey("swap_khronos_openxr_loader")
         val COMPAT_MODE = stringPreferencesKey("compat_mode")
         val ABI_MODE = stringPreferencesKey("abi_mode")
         val FORCE_EXTRACT_LIBS = booleanPreferencesKey("force_extract_native_libs")
-        val BYPASS_UNITY_XR_BOOT = booleanPreferencesKey("bypass_unity_xr_boot")
+        val BUMP_LEGACY_TARGET_SDK = booleanPreferencesKey("bump_legacy_target_sdk_32bit")
+        val BYPASS_UNITY_XR_BOOT = booleanPreferencesKey("bypass_unity_xr_boot_v2")
         val ENABLE_HANDS = booleanPreferencesKey("enable_hands")
         val DUAL_HAND_CONTROLLERS = booleanPreferencesKey("dual_hand_controllers")
         val HAND_MODE = stringPreferencesKey("hand_mode")
@@ -57,6 +59,7 @@ class PatchedApkRepository(private val context: Context) {
     val configFlow: Flow<VrPatchConfig> = context.xrPrefsDataStore.data.map { p ->
         VrPatchConfig(
             enableOpenXr = p[PrefKeys.ENABLE_OPENXR] ?: true,
+            swapToKhronosOpenXrLoader = p[PrefKeys.SWAP_KHRONOS_LOADER] ?: true,
             compatibilityMode = p[PrefKeys.COMPAT_MODE]?.let { name ->
                 VrCompatibilityMode.entries.find { it.name == name }
             } ?: VrCompatibilityMode.SAFE_UNIVERSAL,
@@ -64,7 +67,8 @@ class PatchedApkRepository(private val context: Context) {
                 AbiCompatibilityMode.entries.find { it.name == name }
             } ?: AbiCompatibilityMode.AUTO_ALL_ARM,
             forceExtractNativeLibs = p[PrefKeys.FORCE_EXTRACT_LIBS] ?: true,
-            bypassUnityXrBootCrash = p[PrefKeys.BYPASS_UNITY_XR_BOOT] ?: true,
+            bumpLegacyTargetSdkFor32Bit = p[PrefKeys.BUMP_LEGACY_TARGET_SDK] ?: true,
+            bypassUnityXrBootCrash = p[PrefKeys.BYPASS_UNITY_XR_BOOT] ?: false,
             enableHandTracking = p[PrefKeys.ENABLE_HANDS] ?: true,
             dualHandControllers = p[PrefKeys.DUAL_HAND_CONTROLLERS] ?: true,
             handTrackingMode = p[PrefKeys.HAND_MODE]?.let { name ->
@@ -93,9 +97,11 @@ class PatchedApkRepository(private val context: Context) {
     suspend fun saveConfig(config: VrPatchConfig) {
         context.xrPrefsDataStore.edit { p ->
             p[PrefKeys.ENABLE_OPENXR] = config.enableOpenXr
+            p[PrefKeys.SWAP_KHRONOS_LOADER] = config.swapToKhronosOpenXrLoader
             p[PrefKeys.COMPAT_MODE] = config.compatibilityMode.name
             p[PrefKeys.ABI_MODE] = config.abiMode.name
             p[PrefKeys.FORCE_EXTRACT_LIBS] = config.forceExtractNativeLibs
+            p[PrefKeys.BUMP_LEGACY_TARGET_SDK] = config.bumpLegacyTargetSdkFor32Bit
             p[PrefKeys.BYPASS_UNITY_XR_BOOT] = config.bypassUnityXrBootCrash
             p[PrefKeys.ENABLE_HANDS] = config.enableHandTracking
             p[PrefKeys.DUAL_HAND_CONTROLLERS] = config.dualHandControllers

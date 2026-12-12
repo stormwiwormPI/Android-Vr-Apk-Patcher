@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.zip.ZipFile
 
 plugins {
   alias(libs.plugins.android.application)
@@ -170,5 +171,71 @@ val copyDebugApk = tasks.register<CopyDebugApkTask>("copyDebugApk") {
 tasks.matching { it.name == "assembleDebug" }.configureEach {
   finalizedBy(copyDebugApk)
 }
+
+// Detached configuration to extract official Khronos libopenxr_loader.so (arm64-v8a + armeabi-v7a)
+// as patchable APK assets without altering XR Patcher's own native ABI surface.
+val openXrLoaderAar by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = false
+}
+
+dependencies {
+  openXrLoaderAar("org.khronos.openxr:openxr_loader_for_android:1.1.63@aar")
+}
+
+abstract class ExtractOpenXrLoadersTask : DefaultTask() {
+  @get:InputFiles
+  abstract val aarFiles: ConfigurableFileCollection
+
+  @get:OutputDirectory
+  abstract val outputAssetsDir: DirectoryProperty
+
+  @TaskAction
+  fun extract() {
+    val outRoot = outputAssetsDir.get().asFile
+    outRoot.mkdirs()
+    val targetAbis = setOf("arm64-v8a", "armeabi-v7a")
+    val extracted = mutableSetOf<String>()
+    aarFiles.files.forEach { aar ->
+      if (!aar.exists()) return@forEach
+      ZipFile(aar).use { zip ->
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+          val entry = entries.nextElement()
+          if (entry.isDirectory || !entry.name.endsWith("/libopenxr_loader.so")) continue
+          val abi = targetAbis.firstOrNull { candidate ->
+            entry.name.contains("/$candidate/") || entry.name.contains("/android.$candidate/")
+          } ?: continue
+          if (extracted.add(abi)) {
+            val dest = File(outRoot, "openxr_loaders/$abi/libopenxr_loader.so")
+            dest.parentFile?.mkdirs()
+            zip.getInputStream(entry).use { input ->
+              dest.outputStream().use { output -> input.copyTo(output) }
+            }
+          }
+        }
+      }
+    }
+    check(extracted.containsAll(targetAbis)) {
+      "Expected Khronos libopenxr_loader.so for $targetAbis, extracted only: $extracted"
+    }
+  }
+}
+
+val extractOpenXrLoaders = tasks.register<ExtractOpenXrLoadersTask>("extractOpenXrLoaders") {
+  aarFiles.from(openXrLoaderAar)
+  outputAssetsDir.set(layout.buildDirectory.dir("generated/openxr_loader_assets"))
+}
+
+androidComponents {
+  onVariants { variant ->
+    variant.sources.assets?.addGeneratedSourceDirectory(
+      extractOpenXrLoaders,
+      ExtractOpenXrLoadersTask::outputAssetsDir,
+    )
+  }
+}
+
 
 

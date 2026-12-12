@@ -51,10 +51,12 @@ data class CompatibilityDiagnostic(
 
 data class VrPatchConfig(
     val enableOpenXr: Boolean = true,
+    val swapToKhronosOpenXrLoader: Boolean = true,
     val compatibilityMode: VrCompatibilityMode = VrCompatibilityMode.SAFE_UNIVERSAL,
     val abiMode: AbiCompatibilityMode = AbiCompatibilityMode.AUTO_ALL_ARM,
     val forceExtractNativeLibs: Boolean = true,
-    val bypassUnityXrBootCrash: Boolean = true,
+    val bumpLegacyTargetSdkFor32Bit: Boolean = true,
+    val bypassUnityXrBootCrash: Boolean = false,
     val enableHandTracking: Boolean = true,
     val dualHandControllers: Boolean = true,
     val handTrackingMode: HandTrackingMode = HandTrackingMode.HIGH,
@@ -160,6 +162,11 @@ data class PermissionReadiness(
     val hasCameraHardware: Boolean = false,
     val hasVrHeadtrackingFeature: Boolean = false,
     val supportsHighRateSensors: Boolean = true,
+    val hasOpenXrRuntimeBroker: Boolean = false,
+    val openXrBrokerPackage: String? = null,
+    val detectedOpenXrRuntimes: List<String> = emptyList(),
+    val supports32BitArm: Boolean = true,
+    val supportedAbis: List<String> = emptyList(),
 )
 
 enum class AppTab {

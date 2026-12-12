@@ -31,12 +31,16 @@ object BinaryXmlPatcher {
 
     // Android framework attribute resource IDs (sorted ascending)
     private const val ATTR_RES_NAME = 0x01010003
+    private const val ATTR_RES_AUTHORITIES = 0x01010018
     private const val ATTR_RES_VALUE = 0x01010024
+    private const val ATTR_RES_TARGET_SDK_VERSION = 0x01010270
     private const val ATTR_RES_REQUIRED = 0x0101028e
     private const val ATTR_RES_EXTRACT_NATIVE_LIBS = 0x010104ea
     private const val ATTR_RES_IS_SPLIT_REQUIRED = 0x01010591
 
     private const val TYPE_STRING = 0x03
+    private const val TYPE_INT_DEC = 0x10
+    private const val TYPE_INT_HEX = 0x11
     private const val TYPE_INT_BOOLEAN = 0x12
 
     private const val ANDROID_NS_URI = "http://schemas.android.com/apk/res/android"
@@ -61,6 +65,8 @@ object BinaryXmlPatcher {
         val ensureLauncherCategory: Boolean = false,
         val softenVrOnlyMode: Boolean = false,
         val forceExtractNativeLibs: Boolean = false,
+        val injectOpenXrBrokerQueries: Boolean = false,
+        val minTargetSdkVersion: Int? = null,
     )
 
     data class PatchOutput(
@@ -73,6 +79,8 @@ object BinaryXmlPatcher {
         val addedLauncherCategory: Boolean = false,
         val softenedVrOnlyMode: Boolean = false,
         val forcedExtractNativeLibs: Boolean = false,
+        val addedOpenXrBrokerQueries: Boolean = false,
+        val bumpedLegacyTargetSdkFrom: Int? = null,
     )
 
     data class InspectInfo(
@@ -80,6 +88,8 @@ object BinaryXmlPatcher {
         val features: Set<String>,
         val metaDataNames: Set<String>,
         val extractNativeLibs: Boolean? = null,
+        val targetSdkVersion: Int? = null,
+        val hasOpenXrBrokerQueries: Boolean = false,
         val isSplitRequired: Boolean = false,
         val hasSplitsMeta: Boolean = false,
         val hasUnityActivity: Boolean = false,
@@ -114,6 +124,11 @@ object BinaryXmlPatcher {
         val needsLauncherCat = request.ensureLauncherCategory && existing.missingPhoneLauncherCategory
         val needsVrOnlySoften = request.softenVrOnlyMode && existing.hasVrOnlyModeMeta
         val needsExtractNativeLibs = request.forceExtractNativeLibs && existing.extractNativeLibs == false
+        val needsOpenXrQueries = request.injectOpenXrBrokerQueries && !existing.hasOpenXrBrokerQueries
+        val minTargetSdk = request.minTargetSdkVersion
+        val needsTargetSdkBump = minTargetSdk != null &&
+            existing.targetSdkVersion != null &&
+            existing.targetSdkVersion in 1 until minTargetSdk
 
         if (permissionsToAdd.isEmpty() &&
             featuresToAdd.isEmpty() &&
@@ -123,7 +138,9 @@ object BinaryXmlPatcher {
             !needsVrRelax &&
             !needsLauncherCat &&
             !needsVrOnlySoften &&
-            !needsExtractNativeLibs
+            !needsExtractNativeLibs &&
+            !needsOpenXrQueries &&
+            !needsTargetSdkBump
         ) {
             return PatchOutput(
                 patchedBytes = axmlBytes,
@@ -164,8 +181,10 @@ object BinaryXmlPatcher {
         val needsNameAttr = permissionsToAdd.isNotEmpty() ||
             featuresToAdd.isNotEmpty() ||
             hasAnyNewMeta ||
-            needsLauncherCat
+            needsLauncherCat ||
+            needsOpenXrQueries
         val nameAttrIdx = if (needsNameAttr) ensureAttrResource("name", ATTR_RES_NAME) else -1
+        val authoritiesAttrIdx = if (needsOpenXrQueries) ensureAttrResource("authorities", ATTR_RES_AUTHORITIES) else -1
         val valueAttrIdx = if (hasAnyNewMeta) ensureAttrResource("value", ATTR_RES_VALUE) else -1
         val requiredAttrIdx = if (featuresToAdd.isNotEmpty()) ensureAttrResource("required", ATTR_RES_REQUIRED) else -1
 
@@ -221,6 +240,58 @@ object BinaryXmlPatcher {
                 )
             )
             manifestInsertChunks.add(buildEndElement(usesFeatureTagIdx))
+        }
+
+        if (needsOpenXrQueries) {
+            // Android 11+ (API 30+) Package Visibility <queries> so libopenxr_loader.so can discover
+            // the Khronos OpenXR Runtime Broker and phone OpenXR compositors (e.g. Monado Android).
+            val queriesTagIdx = ensureString("queries")
+            val providerTagIdx = ensureString("provider")
+            val intentTagIdx = ensureString("intent")
+            val actionTagIdx = ensureString("action")
+            val brokerAuthStrIdx = ensureString("org.khronos.openxr.runtime_broker")
+            val sysBrokerAuthStrIdx = ensureString("org.khronos.openxr.system_runtime_broker")
+            val runtimeServiceStrIdx = ensureString("org.khronos.openxr.OpenXRRuntimeService")
+            val apiLayerServiceStrIdx = ensureString("org.khronos.openxr.OpenXRApiLayerService")
+
+            manifestInsertChunks.add(buildStartElement(queriesTagIdx, emptyList()))
+            for (authStrIdx in listOf(brokerAuthStrIdx, sysBrokerAuthStrIdx)) {
+                manifestInsertChunks.add(
+                    buildStartElement(
+                        tagNameIdx = providerTagIdx,
+                        attributes = listOf(
+                            EncodedAttr(
+                                nsIdx = androidNsIdx,
+                                nameIdx = authoritiesAttrIdx,
+                                rawValueIdx = authStrIdx,
+                                dataType = TYPE_STRING,
+                                data = authStrIdx,
+                            )
+                        ),
+                    )
+                )
+                manifestInsertChunks.add(buildEndElement(providerTagIdx))
+            }
+            for (actionStrIdx in listOf(runtimeServiceStrIdx, apiLayerServiceStrIdx)) {
+                manifestInsertChunks.add(buildStartElement(intentTagIdx, emptyList()))
+                manifestInsertChunks.add(
+                    buildStartElement(
+                        tagNameIdx = actionTagIdx,
+                        attributes = listOf(
+                            EncodedAttr(
+                                nsIdx = androidNsIdx,
+                                nameIdx = nameAttrIdx,
+                                rawValueIdx = actionStrIdx,
+                                dataType = TYPE_STRING,
+                                data = actionStrIdx,
+                            )
+                        ),
+                    )
+                )
+                manifestInsertChunks.add(buildEndElement(actionTagIdx))
+                manifestInsertChunks.add(buildEndElement(intentTagIdx))
+            }
+            manifestInsertChunks.add(buildEndElement(queriesTagIdx))
         }
 
         val applicationInsertChunks = mutableListOf<ByteArray>()
@@ -343,6 +414,7 @@ object BinaryXmlPatcher {
         var actuallyAddedLauncher = false
         var actuallySoftenedVrOnly = false
         var actuallyForcedExtractNativeLibs = false
+        var bumpedLegacyTargetSdkFrom: Int? = null
 
         parsed.xmlChunks.forEachIndexed { idx, chunk ->
             if (idx == applicationStartIdx && manifestInsertChunks.isNotEmpty()) {
@@ -449,6 +521,25 @@ object BinaryXmlPatcher {
                 }
             }
 
+            // 5. Bump legacy android:targetSdkVersion < 24 on <uses-sdk> so Android 14+ allows installing 32-bit games
+            if (needsTargetSdkBump &&
+                minTargetSdk != null &&
+                chunk.type == RES_XML_START_ELEMENT_TYPE &&
+                chunk.tagName == "uses-sdk" &&
+                chunk.targetSdkAttrOffset >= 0 &&
+                chunk.targetSdkVersion != null &&
+                chunk.targetSdkVersion < minTargetSdk
+            ) {
+                val patchedChunk = rawChunkBytes.copyOf()
+                val off = chunk.targetSdkAttrOffset
+                if (writeInt32Le(patchedChunk, off + 8, -1) &&
+                    writeInt32Le(patchedChunk, off + 16, minTargetSdk)
+                ) {
+                    rawChunkBytes = patchedChunk
+                    bumpedLegacyTargetSdkFrom = chunk.targetSdkVersion
+                }
+            }
+
             finalXmlChunks.add(rawChunkBytes)
         }
 
@@ -495,6 +586,8 @@ object BinaryXmlPatcher {
             addedLauncherCategory = actuallyAddedLauncher,
             softenedVrOnlyMode = actuallySoftenedVrOnly,
             forcedExtractNativeLibs = actuallyForcedExtractNativeLibs,
+            addedOpenXrBrokerQueries = needsOpenXrQueries,
+            bumpedLegacyTargetSdkFrom = bumpedLegacyTargetSdkFrom,
         )
     }
 
@@ -528,6 +621,8 @@ object BinaryXmlPatcher {
         val attrs: Map<String, String>,
         val extractNativeLibs: Boolean? = null,
         val extractNativeLibsFalseAttrOffset: Int = -1,
+        val targetSdkVersion: Int? = null,
+        val targetSdkAttrOffset: Int = -1,
         val isSplitRequired: Boolean = false,
         val isSplitRequiredAttrOffset: Int = -1,
         val requiredTrueAttrOffset: Int = -1,
@@ -559,6 +654,8 @@ object BinaryXmlPatcher {
         val features = mutableSetOf<String>()
         val metaDataNames = mutableSetOf<String>()
         var extractNativeLibs: Boolean? = null
+        var targetSdkVersion: Int? = null
+        var hasOpenXrBrokerQueries = false
         var isSplitRequired = false
         var hasSplitsMeta = false
         var hasUnityActivity = false
@@ -570,6 +667,7 @@ object BinaryXmlPatcher {
         var hasAnyLauncherCategory = false
         var hasMainWithVrOrInfoOnly = false
         var inFilter = false
+        var inQueries = false
         var fMain = false
         var fLauncher = false
         var fVrOrInfo = false
@@ -578,6 +676,18 @@ object BinaryXmlPatcher {
             if (chunk.type == RES_XML_START_ELEMENT_TYPE) {
                 if (chunk.tagName == "application" && chunk.extractNativeLibs != null) {
                     extractNativeLibs = chunk.extractNativeLibs
+                }
+                if (chunk.tagName == "uses-sdk" && chunk.targetSdkVersion != null) {
+                    targetSdkVersion = chunk.targetSdkVersion
+                }
+                if (chunk.tagName == "queries") {
+                    inQueries = true
+                }
+                if (inQueries && chunk.tagName == "provider") {
+                    val auth = chunk.attrs["authorities"].orEmpty()
+                    if (auth.contains("org.khronos.openxr.runtime_broker")) {
+                        hasOpenXrBrokerQueries = true
+                    }
                 }
                 if (chunk.isSplitRequired) {
                     isSplitRequired = true
@@ -656,11 +766,15 @@ object BinaryXmlPatcher {
                         }
                     }
                 }
-            } else if (chunk.type == RES_XML_END_ELEMENT_TYPE && chunk.tagName == "intent-filter" && inFilter) {
-                if (fMain && fVrOrInfo && !fLauncher) {
-                    hasMainWithVrOrInfoOnly = true
+            } else if (chunk.type == RES_XML_END_ELEMENT_TYPE) {
+                if (chunk.tagName == "intent-filter" && inFilter) {
+                    if (fMain && fVrOrInfo && !fLauncher) {
+                        hasMainWithVrOrInfoOnly = true
+                    }
+                    inFilter = false
+                } else if (chunk.tagName == "queries" && inQueries) {
+                    inQueries = false
                 }
-                inFilter = false
             }
         }
 
@@ -669,6 +783,8 @@ object BinaryXmlPatcher {
             features = features,
             metaDataNames = metaDataNames,
             extractNativeLibs = extractNativeLibs,
+            targetSdkVersion = targetSdkVersion,
+            hasOpenXrBrokerQueries = hasOpenXrBrokerQueries,
             isSplitRequired = isSplitRequired,
             hasSplitsMeta = hasSplitsMeta,
             hasUnityActivity = hasUnityActivity,
@@ -755,6 +871,8 @@ object BinaryXmlPatcher {
                     val attrs = mutableMapOf<String, String>()
                     var extractNativeLibs: Boolean? = null
                     var extractNativeLibsFalseAttrOffset = -1
+                    var targetSdkVersion: Int? = null
+                    var targetSdkAttrOffset = -1
                     var isSplitRequired = false
                     var isSplitRequiredAttrOffset = -1
                     var requiredTrueAttrOffset = -1
@@ -802,10 +920,17 @@ object BinaryXmlPatcher {
                             }
                             when (aResId) {
                                 ATTR_RES_NAME -> attrs["name"] = aVal
+                                ATTR_RES_AUTHORITIES -> attrs["authorities"] = aVal
                                 ATTR_RES_VALUE -> {
                                     attrs["value"] = aVal
                                     if (tvType == TYPE_STRING) {
                                         valueStringAttrOffset = aPos - offset
+                                    }
+                                }
+                                ATTR_RES_TARGET_SDK_VERSION -> {
+                                    if (tvType == TYPE_INT_DEC || tvType == TYPE_INT_HEX) {
+                                        targetSdkVersion = tvData
+                                        targetSdkAttrOffset = aPos - offset
                                     }
                                 }
                                 ATTR_RES_REQUIRED -> {
@@ -843,6 +968,8 @@ object BinaryXmlPatcher {
                             attrs = attrs,
                             extractNativeLibs = extractNativeLibs,
                             extractNativeLibsFalseAttrOffset = extractNativeLibsFalseAttrOffset,
+                            targetSdkVersion = targetSdkVersion,
+                            targetSdkAttrOffset = targetSdkAttrOffset,
                             isSplitRequired = isSplitRequired,
                             isSplitRequiredAttrOffset = isSplitRequiredAttrOffset,
                             requiredTrueAttrOffset = requiredTrueAttrOffset,
