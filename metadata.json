@@ -1,0 +1,6 @@
+{
+  "name": "XR Patcher",
+  "description": "Import Android APKs, patch them with OpenXR hand tracking, gyroscope, and curved split-screen VR optics, sign, and install.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,114 @@
+package com.example.model
+
+enum class HandTrackingMode(val label: String, val metaValue: String) {
+    STANDARD("Standard 30Hz", "LOW"),
+    HIGH("High 60Hz", "HIGH"),
+    MAX_OPTICAL("Optical 90Hz V2", "MAX"),
+}
+
+enum class GyroDofMode(val label: String, val code: String) {
+    DOF_3("3DoF Head Rotation", "3dof_rot"),
+    NECK_MODEL_6DOF("6DoF Neck Model Fusion", "6dof_neck"),
+}
+
+data class VrPatchConfig(
+    val enableOpenXr: Boolean = true,
+    val enableHandTracking: Boolean = true,
+    val handTrackingMode: HandTrackingMode = HandTrackingMode.HIGH,
+    val pinchToClick: Boolean = true,
+    val enableGyroscope: Boolean = true,
+    val gyroDofMode: GyroDofMode = GyroDofMode.NECK_MODEL_6DOF,
+    val gyroSensitivity: Float = 1.0f,
+    val driftCorrection: Boolean = true,
+    val enableSplitScreen: Boolean = true,
+    val curvatureK1: Float = 0.24f,
+    val curvatureK2: Float = 0.18f,
+    val ipdMm: Float = 63.0f,
+    val fovDegrees: Float = 96f,
+    val chromaticAberrationFix: Boolean = true,
+    val forceVrOnlyMode: Boolean = true,
+    val tapScreenToTrigger: Boolean = true,
+)
+
+data class ApkInspectResult(
+    val sourcePath: String,
+    val fileName: String,
+    val appLabel: String,
+    val packageName: String,
+    val versionName: String,
+    val versionCode: Long,
+    val sizeBytes: Long,
+    val minSdk: Int,
+    val targetSdk: Int,
+    val nativeAbis: List<String>,
+    val detectedEngine: String,
+    val existingPermissions: List<String>,
+    val hasOpenXrLoader: Boolean,
+    val hasExistingVrMeta: Boolean,
+    val dexCount: Int,
+    val entryCount: Int,
+    val hasV2SignatureBlock: Boolean,
+)
+
+data class ManifestPatchDiff(
+    val addedPermissions: List<String> = emptyList(),
+    val addedFeatures: List<String> = emptyList(),
+    val addedMetaData: List<Pair<String, String>> = emptyList(),
+    val injectedAssets: List<String> = emptyList(),
+    val manifestBinaryModified: Boolean = false,
+)
+
+enum class StepStatus {
+    PENDING,
+    RUNNING,
+    SUCCESS,
+    WARNING,
+    ERROR,
+}
+
+data class PatchStepLog(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val status: StepStatus,
+)
+
+data class PatchedApkRecord(
+    val id: String,
+    val appLabel: String,
+    val packageName: String,
+    val versionName: String,
+    val outputPath: String,
+    val sizeBytes: Long,
+    val createdAtEpochMs: Long,
+    val certSha256: String,
+    val configSummary: String,
+    val diff: ManifestPatchDiff,
+)
+
+data class SensorTelemetry(
+    val yawDeg: Float = 0f,
+    val pitchDeg: Float = 0f,
+    val rollDeg: Float = 0f,
+    val gyroRateHz: Int = 0,
+    val hasGyroscope: Boolean = false,
+    val hasRotationVector: Boolean = false,
+    val hasAccelerometer: Boolean = false,
+    val isLive: Boolean = false,
+)
+
+data class PermissionReadiness(
+    val canInstallPackages: Boolean = false,
+    val hasCameraPermission: Boolean = false,
+    val hasGyroscopeHardware: Boolean = false,
+    val hasRotationVectorHardware: Boolean = false,
+    val hasCameraHardware: Boolean = false,
+    val hasVrHeadtrackingFeature: Boolean = false,
+    val supportsHighRateSensors: Boolean = true,
+)
+
+enum class AppTab {
+    PATCHER,
+    VR_PREVIEW,
+    LIBRARY,
+}
