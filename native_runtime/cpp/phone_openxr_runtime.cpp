@@ -833,7 +833,10 @@ out vec4 fragColor;
 vec2 barrel(vec2 p, float scale) {
     float r2 = dot(p, p);
     float f = 1.0 + (uParams.x * r2) + (uParams.y * r2 * r2);
-    return p * f * scale;
+    // Normalise so the middle of each image edge maps exactly to the viewport edge: the picture fills
+    // the eye area and only the corners curve in (barrel shape) instead of the whole image shrinking.
+    float fEdge = 1.0 + uParams.x + uParams.y;
+    return p * (f / fEdge) * scale;
 }
 
 vec3 encodeSrgb(vec3 c) {
@@ -882,7 +885,10 @@ out vec4 fragColor;
 vec2 barrel(vec2 p, float scale) {
     float r2 = dot(p, p);
     float f = 1.0 + (uParams.x * r2) + (uParams.y * r2 * r2);
-    return p * f * scale;
+    // Normalise so the middle of each image edge maps exactly to the viewport edge: the picture fills
+    // the eye area and only the corners curve in (barrel shape) instead of the whole image shrinking.
+    float fEdge = 1.0 + uParams.x + uParams.y;
+    return p * (f / fEdge) * scale;
 }
 
 vec3 encodeSrgb(vec3 c) {
@@ -1104,7 +1110,7 @@ static void drawSwapchainSubImage(
     float rh = (subImage.imageRect.extent.height > 0 ? (float)subImage.imageRect.extent.height : sh) / sh;
 
     float ipdShift = applyLensWarp ? (g_profile.ipdMm - 63.0f) / 160.0f : 0.0f;
-    float centerShift = isRightEye ? -ipdShift : ipdShift;
+    float centerShift = 0.0f; (void)ipdShift; (void)isRightEye;
     float caOffset = (applyLensWarp && g_profile.chromaticFix) ? 0.008f : 0.0f;
     float k1 = (applyLensWarp && g_profile.enableSplitScreen) ? g_profile.k1 : 0.0f;
     float k2 = (applyLensWarp && g_profile.enableSplitScreen) ? g_profile.k2 : 0.0f;
@@ -1174,6 +1180,40 @@ static void drawMonoSubImage(const XrSwapchainSubImage& subImage, int surfW, int
     drawSwapchainSubImage(subImage, x, y, w, h, false, false);
 }
 
+// Split-screen layout: the two eye images sit side by side in the middle of the screen (touching,
+// like a phone VR viewer), each with the aspect ratio of the rendered eye image, instead of being
+// centred inside separate half-screens (which left a wide gap and shrank the picture).
+struct EyeRects { int lx, ly, lw, lh, rx, ry, rw, rh; };
+
+static float subImageAspect(const XrSwapchainSubImage& subImage) {
+    float w = (float)subImage.imageRect.extent.width;
+    float h = (float)subImage.imageRect.extent.height;
+    if (w <= 0.0f || h <= 0.0f) {
+        auto* sc = reinterpret_cast<SwapchainObj*>(subImage.swapchain);
+        if (sc) { w = (float)sc->info.width; h = (float)sc->info.height; }
+    }
+    return (w > 0.0f && h > 0.0f) ? (w / h) : 1.0f;
+}
+
+static EyeRects computeEyeRects(int surfW, int surfH, float eyeAspect) {
+    int halfW = surfW / 2;
+    int eyeH = surfH;
+    int eyeW = (int)((float)eyeH * eyeAspect + 0.5f);
+    if (eyeW > halfW) {
+        eyeW = halfW;
+        eyeH = std::max(1, (int)((float)eyeW / eyeAspect + 0.5f));
+    }
+    eyeW = std::max(1, eyeW);
+    // IPD setting nudges the eyes apart (>63mm) or together (<63mm); 63mm = touching.
+    int shift = (int)((g_profile.ipdMm - 63.0f) * 0.01f * (float)eyeW);
+    shift = std::max(-eyeW / 20, std::min(halfW - eyeW, shift));
+    int y = (surfH - eyeH) / 2;
+    EyeRects r;
+    r.lw = eyeW; r.lh = eyeH; r.ly = y; r.lx = halfW - eyeW - shift;
+    r.rw = eyeW; r.rh = eyeH; r.ry = y; r.rx = halfW + shift;
+    return r;
+}
+
 static void compositeFrameToPhoneOverlay(const XrFrameEndInfo* frameEndInfo) {
     if (!frameEndInfo || frameEndInfo->layerCount == 0 || !frameEndInfo->layers) return;
 
@@ -1237,7 +1277,6 @@ static void compositeFrameToPhoneOverlay(const XrFrameEndInfo* frameEndInfo) {
     glClear(GL_COLOR_BUFFER_BIT);
 
     bool drewBaseLayer = false;
-    int halfW = surfW / 2;
 
     for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
         const XrCompositionLayerBaseHeader* hdr = frameEndInfo->layers[i];
@@ -1252,8 +1291,9 @@ static void compositeFrameToPhoneOverlay(const XrFrameEndInfo* frameEndInfo) {
                 glDisable(GL_BLEND);
             }
             if (proj->viewCount >= 2 && g_profile.enableSplitScreen) {
-                drawSwapchainSubImage(proj->views[0].subImage, 0, 0, halfW, surfH, false, true);
-                drawSwapchainSubImage(proj->views[1].subImage, halfW, 0, surfW - halfW, surfH, true, true);
+                EyeRects er = computeEyeRects(surfW, surfH, subImageAspect(proj->views[0].subImage));
+                drawSwapchainSubImage(proj->views[0].subImage, er.lx, er.ly, er.lw, er.lh, false, true);
+                drawSwapchainSubImage(proj->views[1].subImage, er.rx, er.ry, er.rw, er.rh, true, true);
             } else if (proj->viewCount >= 1) {
                 // Mono view: no lens warp / IPD shift / vignette, and keep the eye image's aspect ratio.
                 drawMonoSubImage(proj->views[0].subImage, surfW, surfH);
@@ -1268,15 +1308,16 @@ static void compositeFrameToPhoneOverlay(const XrFrameEndInfo* frameEndInfo) {
                 glDisable(GL_BLEND);
             }
             if (g_profile.enableSplitScreen) {
-                int insetX = halfW / 10;
-                int insetY = surfH / 10;
-                int qw = std::max(1, halfW - 2 * insetX);
-                int qh = std::max(1, surfH - 2 * insetY);
+                EyeRects er = computeEyeRects(surfW, surfH, 1.0f);
+                int insetX = er.lw / 10;
+                int insetY = er.lh / 10;
+                int qw = std::max(1, er.lw - 2 * insetX);
+                int qh = std::max(1, er.lh - 2 * insetY);
                 if (quad->eyeVisibility == XR_EYE_VISIBILITY_BOTH || quad->eyeVisibility == XR_EYE_VISIBILITY_LEFT) {
-                    drawSwapchainSubImage(quad->subImage, insetX, insetY, qw, qh, false, true);
+                    drawSwapchainSubImage(quad->subImage, er.lx + insetX, er.ly + insetY, qw, qh, false, true);
                 }
                 if (quad->eyeVisibility == XR_EYE_VISIBILITY_BOTH || quad->eyeVisibility == XR_EYE_VISIBILITY_RIGHT) {
-                    drawSwapchainSubImage(quad->subImage, halfW + insetX, insetY, std::max(1, (surfW - halfW) - 2 * insetX), qh, true, true);
+                    drawSwapchainSubImage(quad->subImage, er.rx + insetX, er.ry + insetY, qw, qh, true, true);
                 }
             } else {
                 drawMonoSubImage(quad->subImage, surfW, surfH);
@@ -1291,11 +1332,12 @@ static void compositeFrameToPhoneOverlay(const XrFrameEndInfo* frameEndInfo) {
                 glDisable(GL_BLEND);
             }
             if (g_profile.enableSplitScreen) {
+                EyeRects er = computeEyeRects(surfW, surfH, 1.0f);
                 if (cyl->eyeVisibility == XR_EYE_VISIBILITY_BOTH || cyl->eyeVisibility == XR_EYE_VISIBILITY_LEFT) {
-                    drawSwapchainSubImage(cyl->subImage, 0, 0, halfW, surfH, false, true);
+                    drawSwapchainSubImage(cyl->subImage, er.lx, er.ly, er.lw, er.lh, false, true);
                 }
                 if (cyl->eyeVisibility == XR_EYE_VISIBILITY_BOTH || cyl->eyeVisibility == XR_EYE_VISIBILITY_RIGHT) {
-                    drawSwapchainSubImage(cyl->subImage, halfW, 0, surfW - halfW, surfH, true, true);
+                    drawSwapchainSubImage(cyl->subImage, er.rx, er.ry, er.rw, er.rh, true, true);
                 }
             } else {
                 drawMonoSubImage(cyl->subImage, surfW, surfH);
